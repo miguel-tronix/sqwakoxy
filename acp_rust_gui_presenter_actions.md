@@ -1,6 +1,10 @@
 # ACP Rust GUI Presenter: Actions & Multi-Agent Specification (XFCE Linux)
 
 This specification defines the actions, message flows, and agent capabilities for a **Rust GUI Presenter** running on **XFCE Linux** that connects to an **Agent Client Protocol (ACP)** backend ([ACP Overview](https://agentclientprotocol.com/protocol/v1/overview)). It covers standard ACP v1/v2 methods, custom document-viewer extensions (load, seek, view), LLM prompting with tool calls, and multi-agent / subagent orchestration using the official [ACP Rust SDK (`agent-client-protocol`)](https://docs.rs/agent-client-protocol/latest/agent_client_protocol/).
+---
+
+## 0. ACP/TUI Reference
+| We want to implement against is in the project Sqwakvox at /home2/app2/sqwakvox |
 
 ---
 

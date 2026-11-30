@@ -1,0 +1,16 @@
+[package]
+name = "sqwakvox-gui"
+description = "XFCE Linux Rust GUI presenter for ACP backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+serde_json.workspace = true
+sqwakvox-acp.workspace = true
+sqwakvox-doc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

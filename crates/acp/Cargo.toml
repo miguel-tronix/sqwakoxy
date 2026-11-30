@@ -1,0 +1,16 @@
+
+[package]
+name = "sqwakvox-acp"
+description = "ACP client bridge for the Sqwakvox GUI presenter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-client-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
