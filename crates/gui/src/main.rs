@@ -11,7 +11,7 @@ fn main() -> eframe::Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    let initial_doc = std::env::args().nth(1).map(PathBuf::from);
+    let initial_docs: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Sqwakvox — ACP Document Presenter")
@@ -25,7 +25,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             app::configure_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::PresenterApp::new(initial_doc)))
+            Ok(Box::new(app::PresenterApp::new(initial_docs)))
         }),
     )
 }

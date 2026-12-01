@@ -527,7 +527,7 @@ pub enum DocCommand {
 #[derive(Debug)]
 pub enum DocResponse {
     Loaded(DocInfo),
-    Closed,
+    Closed(DocId),
     Seeked(SeekResult),
     Page(PageRender),
     Text(Vec<PageText>),
@@ -648,7 +648,7 @@ fn run_worker(commands: Receiver<DocCommand>, events: Sender<DocEvent>) {
                 request_id,
                 result: engine
                     .close(&doc_id)
-                    .map(|()| DocResponse::Closed)
+                    .map(|()| DocResponse::Closed(doc_id))
                     .map_err(|e| e.to_string()),
             },
             DocCommand::Seek {
@@ -1066,5 +1066,56 @@ mod tests {
         };
         assert_eq!(info.page_count, 1);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn worker_keeps_multiple_documents_open_and_reports_closed_id() {
+        let path_a = temp_text("worker-a.txt", "alpha\u{c}beta");
+        let path_b = temp_text("worker-b.txt", "gamma");
+        let (service, events) = DocService::spawn();
+        let timeout = std::time::Duration::from_secs(5);
+
+        let req_a = next_request_id();
+        service.load(req_a, &path_a);
+        let DocResponse::Loaded(info_a) = events.recv_timeout(timeout).unwrap().result.unwrap()
+        else {
+            panic!("expected loaded response for doc A");
+        };
+
+        let req_b = next_request_id();
+        service.load(req_b, &path_b);
+        let DocResponse::Loaded(info_b) = events.recv_timeout(timeout).unwrap().result.unwrap()
+        else {
+            panic!("expected loaded response for doc B");
+        };
+        assert_ne!(info_a.doc_id, info_b.doc_id);
+
+        service.view_page(next_request_id(), info_a.doc_id.clone(), 2, 96, PageFormat::Rgba);
+        let DocResponse::Page(page_a) = events.recv_timeout(timeout).unwrap().result.unwrap()
+        else {
+            panic!("expected page response for doc A");
+        };
+        assert_eq!(page_a.doc_id, info_a.doc_id);
+        assert_eq!(page_a.text, "beta");
+
+        service.close(next_request_id(), info_a.doc_id.clone());
+        let DocResponse::Closed(closed_id) =
+            events.recv_timeout(timeout).unwrap().result.unwrap()
+        else {
+            panic!("expected closed response");
+        };
+        assert_eq!(closed_id, info_a.doc_id);
+
+        // Doc B remains open and readable after closing Doc A.
+        service.view_page(next_request_id(), info_b.doc_id.clone(), 1, 96, PageFormat::Rgba);
+        let DocResponse::Page(page_b) = events.recv_timeout(timeout).unwrap().result.unwrap()
+        else {
+            panic!("expected page response for doc B");
+        };
+        assert_eq!(page_b.doc_id, info_b.doc_id);
+        assert_eq!(page_b.text.trim(), "gamma");
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
     }
 }
