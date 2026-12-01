@@ -64,6 +64,44 @@ pub struct ModesView {
     pub available: Vec<ModeView>,
 }
 
+/// One selectable choice inside a session configuration option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigOptionChoiceView {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub group: Option<String>,
+}
+
+/// Type-specific payload of a session configuration option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigOptionKindView {
+    Select {
+        current_value: String,
+        options: Vec<ConfigOptionChoiceView>,
+    },
+    Boolean {
+        current_value: bool,
+    },
+}
+
+/// A session configuration option (e.g. `model`) exposed by the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigOptionView {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub kind: ConfigOptionKindView,
+}
+
+/// Value sent to `session/set_config_option`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigOptionValue {
+    Select(String),
+    Boolean(bool),
+}
+
 /// A tool call as first announced by the agent.
 #[derive(Clone, Debug, Default)]
 pub struct ToolCallView {
@@ -202,6 +240,7 @@ pub enum UiUpdate {
     AvailableCommands(Vec<CommandView>),
     Usage(UsageView),
     CurrentMode(String),
+    ConfigOptions(Vec<ConfigOptionView>),
     SessionTitle(String),
     Subagent(SubagentView),
     SessionMessage {
@@ -245,10 +284,12 @@ pub enum AcpEvent {
     SessionCreated {
         session_id: String,
         modes: Option<ModesView>,
+        config_options: Vec<ConfigOptionView>,
     },
     SessionLoaded {
         session_id: String,
         modes: Option<ModesView>,
+        config_options: Vec<ConfigOptionView>,
     },
     PromptStarted {
         session_id: String,
@@ -356,6 +397,10 @@ pub enum AcpCommand {
     },
     SetMode {
         mode_id: String,
+    },
+    SetConfigOption {
+        config_id: String,
+        value: ConfigOptionValue,
     },
     RespondPermission {
         request_id: u64,

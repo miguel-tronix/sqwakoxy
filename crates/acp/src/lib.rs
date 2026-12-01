@@ -21,7 +21,8 @@ pub mod terminal;
 
 pub use bridge::AcpClient;
 pub use event::{
-    AcpCommand, AcpEvent, AgentCapabilitiesView, AgentConfig, AgentInfo, CommandView, CostView,
+    AcpCommand, AcpEvent, AgentCapabilitiesView, AgentConfig, AgentInfo, CommandView,
+    ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionValue, ConfigOptionView, CostView,
     ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationRequestView,
     LocationView, ModeView, ModesView, PermissionOptionView, PermissionRequestView,
     PlanEntryView, PromptContext, RectView, SubagentView, ToolCallUpdateView, ToolCallView,
