@@ -1,9 +1,6 @@
 name: Tests
 
-on:
-  push:
-    branches: [main]
-  pull_request:
+on: [push, pull_request]
 
 jobs:
   test:
@@ -41,6 +38,7 @@ jobs:
             libxcb-xfixes0-dev \
             libxcb1-dev \
             libxcursor-dev \
+            libxdo-dev \
             libxi-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
