@@ -3,14 +3,15 @@
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema,
-    ElicitationScope, Plan, SessionMessage, SessionModeState, StateUpdate,
-    SubagentUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
-    UsageUpdate,
+    ElicitationScope, Plan, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionMessage, SessionModeState, StateUpdate, SubagentUpdate,
+    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, UsageUpdate,
 };
 
 use crate::event::{
-    CommandView, ElicitationField, ElicitationFieldKind, ElicitationRequestView, LocationView,
-    ModesView, PlanEntryView, SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
+    CommandView, ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionView, ElicitationField,
+    ElicitationFieldKind, ElicitationRequestView, LocationView, ModesView, PlanEntryView,
+    SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
 };
 
 /// Extract a textual representation from a content block.
@@ -164,6 +165,68 @@ pub fn modes_view(modes: &SessionModeState) -> ModesView {
             })
             .collect(),
     }
+}
+
+/// Convert session configuration options.
+#[must_use]
+pub fn config_options_view(options: &[SessionConfigOption]) -> Vec<ConfigOptionView> {
+    options
+        .iter()
+        .map(|option| {
+            let category = option.category.as_ref().map(|cat| match cat {
+                SessionConfigOptionCategory::Mode => "mode".to_string(),
+                SessionConfigOptionCategory::Model => "model".to_string(),
+                SessionConfigOptionCategory::ModelConfig => "model_config".to_string(),
+                SessionConfigOptionCategory::ThoughtLevel => "thought_level".to_string(),
+                SessionConfigOptionCategory::Other(other) => other.clone(),
+                _ => "other".to_string(),
+            });
+            let kind = match &option.kind {
+                SessionConfigKind::Select(select) => {
+                    let choices = match &select.options {
+                        SessionConfigSelectOptions::Ungrouped(items) => items
+                            .iter()
+                            .map(|item| ConfigOptionChoiceView {
+                                id: item.value.0.to_string(),
+                                name: item.name.clone(),
+                                description: item.description.clone(),
+                                group: None,
+                            })
+                            .collect(),
+                        SessionConfigSelectOptions::Grouped(groups) => groups
+                            .iter()
+                            .flat_map(|group| {
+                                group.options.iter().map(|item| ConfigOptionChoiceView {
+                                    id: item.value.0.to_string(),
+                                    name: item.name.clone(),
+                                    description: item.description.clone(),
+                                    group: Some(group.name.clone()),
+                                })
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    ConfigOptionKindView::Select {
+                        current_value: select.current_value.0.to_string(),
+                        options: choices,
+                    }
+                }
+                SessionConfigKind::Boolean(boolean) => ConfigOptionKindView::Boolean {
+                    current_value: boolean.current_value,
+                },
+                _ => ConfigOptionKindView::Boolean {
+                    current_value: false,
+                },
+            };
+            ConfigOptionView {
+                id: option.id.0.to_string(),
+                name: option.name.clone(),
+                description: option.description.clone(),
+                category,
+                kind,
+            }
+        })
+        .collect()
 }
 
 /// Convert available commands.

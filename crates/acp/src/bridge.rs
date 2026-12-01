@@ -25,8 +25,9 @@ use agent_client_protocol::v1::schema::{
     PermissionOptionKind, PlanCapabilities, PromptRequest, ReadTextFileRequest,
     ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    SetSessionModeRequest, SubagentCapabilities, TerminalExitStatus, TerminalId,
+    SelectedPermissionOutcome, SessionConfigOptionValue, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities,
+    TerminalExitStatus, TerminalId,
     TerminalOutputRequest, TerminalOutputResponse, TextContent,
     WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest,
     WriteTextFileResponse,
@@ -39,9 +40,9 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::convert;
 use crate::event::{
-    AcpCommand, AcpEvent, AgentCapabilitiesView, AgentConfig, AgentInfo, ElicitationDecision,
-    ElicitationRequestView, PermissionOptionView, PermissionRequestView, PromptContext,
-    SubagentView, UiUpdate,
+    AcpCommand, AcpEvent, AgentCapabilitiesView, AgentConfig, AgentInfo, ConfigOptionValue,
+    ElicitationDecision, ElicitationRequestView, PermissionOptionView, PermissionRequestView,
+    PromptContext, SubagentView, UiUpdate,
 };
 use crate::fs_guard;
 use crate::terminal::TerminalManager;
@@ -428,6 +429,11 @@ async fn run_connection(
     shared.emit(AcpEvent::SessionCreated {
         session_id: response.session_id.to_string(),
         modes: response.modes.as_ref().map(convert::modes_view),
+        config_options: response
+            .config_options
+            .as_deref()
+            .map(convert::config_options_view)
+            .unwrap_or_default(),
     });
 
     while let Some(command) = commands.recv().await {
@@ -489,6 +495,11 @@ async fn run_connection(
                         shared.emit(AcpEvent::SessionCreated {
                             session_id: response.session_id.to_string(),
                             modes: response.modes.as_ref().map(convert::modes_view),
+                            config_options: response
+                                .config_options
+                                .as_deref()
+                                .map(convert::config_options_view)
+                                .unwrap_or_default(),
                         });
                     }
                     Err(error) => {
@@ -508,6 +519,11 @@ async fn run_connection(
                         shared.emit(AcpEvent::SessionLoaded {
                             session_id,
                             modes: response.modes.as_ref().map(convert::modes_view),
+                            config_options: response
+                                .config_options
+                                .as_deref()
+                                .map(convert::config_options_view)
+                                .unwrap_or_default(),
                         });
                     }
                     Err(error) => {
@@ -526,6 +542,44 @@ async fn run_connection(
                     .await
                 {
                     shared.emit(AcpEvent::Error(format!("session/set_mode failed: {error}")));
+                }
+            }
+            AcpCommand::SetConfigOption { config_id, value } => {
+                let Some(session_id) = shared.session_id() else {
+                    shared.emit(AcpEvent::Error("no active session".to_string()));
+                    continue;
+                };
+                let sdk_value = match value {
+                    ConfigOptionValue::Select(id) => SessionConfigOptionValue::ValueId {
+                        value: id.into(),
+                    },
+                    ConfigOptionValue::Boolean(b) => SessionConfigOptionValue::Boolean { value: b },
+                };
+                match connection
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        session_id,
+                        config_id,
+                        sdk_value,
+                    ))
+                    .block_task()
+                    .await
+                {
+                    Ok(response) => {
+                        shared.emit(AcpEvent::Update {
+                            session_id: shared
+                                .session_id()
+                                .map(|id| id.to_string())
+                                .unwrap_or_default(),
+                            update: UiUpdate::ConfigOptions(convert::config_options_view(
+                                &response.config_options,
+                            )),
+                        });
+                    }
+                    Err(error) => {
+                        shared.emit(AcpEvent::Error(format!(
+                            "session/set_config_option failed: {error}"
+                        )));
+                    }
                 }
             }
             AcpCommand::RespondPermission {
@@ -748,10 +802,12 @@ fn handle_session_notification(shared: &Shared, notification: SessionNotificatio
             title: notice.title,
             description: notice.description,
         },
+        SessionUpdate::ConfigOptionUpdate(update) => {
+            UiUpdate::ConfigOptions(convert::config_options_view(&update.config_options))
+        }
         SessionUpdate::PlanUpdate(_)
         | SessionUpdate::CompactionUpdate(_)
-        | SessionUpdate::CompactionSummaryChunk(_)
-        | SessionUpdate::ConfigOptionUpdate(_) => {
+        | SessionUpdate::CompactionSummaryChunk(_) => {
             UiUpdate::Unknown("unsupported session update".to_string())
         }
         _ => UiUpdate::Unknown("unhandled session update".to_string()),

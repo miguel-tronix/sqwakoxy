@@ -7,10 +7,10 @@ use std::sync::mpsc::Receiver;
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use serde_json::Value;
 use sqwakvox_acp::{
-    AcpClient, AcpCommand, AcpEvent, AgentConfig, CommandView, ElicitationDecision,
-    ElicitationFieldKind, ElicitationRequestView, ModesView, PermissionRequestView,
-    PlanEntryView, PromptContext, RectView, SubagentView, ToolCallUpdateView, ToolCallView,
-    UiUpdate, UsageView,
+    AcpClient, AcpCommand, AcpEvent, AgentConfig, CommandView, ConfigOptionKindView,
+    ConfigOptionValue, ConfigOptionView, ElicitationDecision, ElicitationFieldKind,
+    ElicitationRequestView, ModesView, PermissionRequestView, PlanEntryView, PromptContext,
+    RectView, SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
 };
 use sqwakvox_doc::{
     DocEvent, DocId, DocInfo, DocResponse, DocService, PageFormat, PageRender, SearchHit,
@@ -73,6 +73,7 @@ pub struct PresenterApp {
     acp_status: String,
     session_id: Option<String>,
     modes: Option<ModesView>,
+    config_options: Vec<ConfigOptionView>,
     commands: Vec<CommandView>,
     usage: Option<UsageView>,
     plan: Vec<PlanEntryView>,
@@ -95,6 +96,9 @@ pub struct PresenterApp {
     pending_elicitations: Vec<ElicitationRequestView>,
     elicitation_values: BTreeMap<String, String>,
     elicitation_bools: BTreeMap<String, bool>,
+    show_key_modal: bool,
+    api_key_provider: String,
+    api_key_input: String,
 }
 
 impl PresenterApp {
@@ -124,6 +128,7 @@ impl PresenterApp {
             acp_status: "Disconnected".to_string(),
             session_id: None,
             modes: None,
+            config_options: Vec::new(),
             commands: Vec::new(),
             usage: None,
             plan: Vec::new(),
@@ -144,6 +149,9 @@ impl PresenterApp {
             pending_elicitations: Vec::new(),
             elicitation_values: BTreeMap::new(),
             elicitation_bools: BTreeMap::new(),
+            show_key_modal: false,
+            api_key_provider: String::new(),
+            api_key_input: String::new(),
         };
 
         if let Some(path) = initial_doc {
@@ -159,6 +167,7 @@ impl PresenterApp {
         }
         self.session_id = None;
         self.modes = None;
+        self.config_options.clear();
         self.commands.clear();
         self.usage = None;
         self.plan.clear();
@@ -362,10 +371,19 @@ impl PresenterApp {
             } => {
                 self.acp_status = format!("Connected: {} {} ({protocol_version})", agent.name, agent.version);
             }
-            AcpEvent::SessionCreated { session_id, modes }
-            | AcpEvent::SessionLoaded { session_id, modes } => {
+            AcpEvent::SessionCreated {
+                session_id,
+                modes,
+                config_options,
+            }
+            | AcpEvent::SessionLoaded {
+                session_id,
+                modes,
+                config_options,
+            } => {
                 self.session_id = Some(session_id);
                 self.modes = modes;
+                self.config_options = config_options;
             }
             AcpEvent::PromptStarted { .. } => {
                 self.turn_active = true;
@@ -464,6 +482,7 @@ impl PresenterApp {
                     modes.current_mode_id = mode_id;
                 }
             }
+            UiUpdate::ConfigOptions(options) => self.config_options = options,
             UiUpdate::SessionTitle(title) => {
                 self.acp_status = format!("Session: {title}");
             }
@@ -533,6 +552,11 @@ impl PresenterApp {
     }
 
     fn send_prompt_text(&mut self, text: String) {
+        let display_text = redact_key_command(&text);
+        self.send_prompt_with_display(text, display_text);
+    }
+
+    fn send_prompt_with_display(&mut self, text: String, display_text: String) {
         let Some(client) = &self.acp else {
             return;
         };
@@ -544,7 +568,7 @@ impl PresenterApp {
             selection: (!self.selection_snippet.trim().is_empty())
                 .then(|| self.selection_snippet.clone()),
         };
-        self.chat.push(ChatItem::User(text.clone()));
+        self.chat.push(ChatItem::User(display_text));
         self.turn_active = true;
         client.send(AcpCommand::Prompt { text, context });
     }
@@ -568,6 +592,7 @@ impl eframe::App for PresenterApp {
             self.render_right_chat_pane(ctx);
         }
         self.render_center_document(ctx);
+        self.render_key_modal(ctx);
         self.render_permission_modal(ctx);
         self.render_elicitation_modal(ctx);
     }
@@ -676,6 +701,83 @@ impl PresenterApp {
                                 .desired_width(160.0),
                         )
                         .on_hover_text("ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)");
+                        if self.has_command("key")
+                            && ui
+                                .selectable_label(self.show_key_modal, "🔑 Key")
+                                .on_hover_text("Configure session API key (/key)")
+                                .clicked()
+                        {
+                            self.show_key_modal = !self.show_key_modal;
+                        }
+                        for option in self.config_options.clone() {
+                            match &option.kind {
+                                ConfigOptionKindView::Select {
+                                    current_value,
+                                    options,
+                                } => {
+                                    let selected_label = options
+                                        .iter()
+                                        .find(|choice| &choice.id == current_value)
+                                        .map(|choice| choice.name.clone())
+                                        .unwrap_or_else(|| current_value.clone());
+                                    let combo = egui::ComboBox::from_id_salt(format!(
+                                        "cfg_{}",
+                                        option.id
+                                    ))
+                                    .selected_text(selected_label);
+                                    combo
+                                        .show_ui(ui, |ui| {
+                                            for choice in options {
+                                                let label = match &choice.group {
+                                                    Some(group) => {
+                                                        format!("{group}: {}", choice.name)
+                                                    }
+                                                    None => choice.name.clone(),
+                                                };
+                                                let mut resp = ui.selectable_label(
+                                                    &choice.id == current_value,
+                                                    label,
+                                                );
+                                                if let Some(desc) = &choice.description {
+                                                    resp = resp.on_hover_text(desc);
+                                                }
+                                                if resp.clicked() {
+                                                    if let Some(client) = &self.acp {
+                                                        client.send(AcpCommand::SetConfigOption {
+                                                            config_id: option.id.clone(),
+                                                            value: ConfigOptionValue::Select(
+                                                                choice.id.clone(),
+                                                            ),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(
+                                            option
+                                                .description
+                                                .as_deref()
+                                                .unwrap_or(&option.name),
+                                        );
+                                }
+                                ConfigOptionKindView::Boolean { current_value } => {
+                                    let mut checked = *current_value;
+                                    let mut resp = ui.checkbox(&mut checked, &option.name);
+                                    if let Some(desc) = &option.description {
+                                        resp = resp.on_hover_text(desc);
+                                    }
+                                    if resp.changed() {
+                                        if let Some(client) = &self.acp {
+                                            client.send(AcpCommand::SetConfigOption {
+                                                config_id: option.id.clone(),
+                                                value: ConfigOptionValue::Boolean(checked),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let Some(modes) = self.modes.clone() {
                             egui::ComboBox::from_id_salt("mode_combo")
                                 .selected_text(modes.current_mode_id.clone())
@@ -865,18 +967,18 @@ impl PresenterApp {
                                 ChatItem::User(text) => {
                                     ui.group(|ui| {
                                         ui.label(RichText::new("You").strong());
-                                        ui.label(text);
+                                        render_chat_text(ui, text, false);
                                     });
                                 }
                                 ChatItem::Agent(text) => {
                                     ui.group(|ui| {
                                         ui.label(RichText::new("Agent").strong());
-                                        ui.label(text);
+                                        render_chat_text(ui, text, false);
                                     });
                                 }
                                 ChatItem::Thought(text) => {
                                     ui.collapsing("Thinking trace", |ui| {
-                                        ui.label(RichText::new(text).small());
+                                        render_chat_text(ui, text, true);
                                     });
                                 }
                                 ChatItem::Tool(call) => {
@@ -894,7 +996,7 @@ impl PresenterApp {
                                             ui.label(RichText::new(format!("{}{}", loc.path.display(), line)).small());
                                         }
                                         for body in &call.content {
-                                            ui.label(RichText::new(body).small());
+                                            render_chat_text(ui, body, true);
                                         }
                                     });
                                 }
@@ -910,7 +1012,7 @@ impl PresenterApp {
                                     );
                                     ui.group(|ui| {
                                         ui.label(RichText::new(route).small().strong());
-                                        ui.label(text);
+                                        render_chat_text(ui, text, false);
                                     });
                                 }
                                 ChatItem::Notice {
@@ -921,7 +1023,7 @@ impl PresenterApp {
                                     ui.group(|ui| {
                                         ui.label(RichText::new(format!("[{severity}] {title}")).strong());
                                         if let Some(desc) = description {
-                                            ui.label(RichText::new(desc).small());
+                                            render_chat_text(ui, desc, true);
                                         }
                                     });
                                 }
@@ -971,6 +1073,74 @@ impl PresenterApp {
                     }
                 });
             });
+    }
+
+    fn render_key_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_key_modal {
+            return;
+        }
+        let mut open = self.show_key_modal;
+        egui::Window::new("Session API Key")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Keys are stored in memory for this ACP session only.");
+                ui.add_space(4.0);
+                egui::Grid::new("api_key_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Provider:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.api_key_provider)
+                                .hint_text("optional (e.g. anthropic, openai)")
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("API Key:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.api_key_input)
+                                .password(true)
+                                .hint_text("sk-...")
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let key = self.api_key_input.trim().to_string();
+                    let provider = self.api_key_provider.trim().to_string();
+                    if ui
+                        .add_enabled(!key.is_empty(), egui::Button::new("Set Key"))
+                        .clicked()
+                    {
+                        let cmd = if provider.is_empty() {
+                            format!("/key {key}")
+                        } else {
+                            format!("/key {provider} {key}")
+                        };
+                        self.api_key_input.clear();
+                        self.send_prompt_text(cmd);
+                        self.show_key_modal = false;
+                    }
+                    if ui.button("Status").clicked() {
+                        self.send_prompt_text("/key".to_string());
+                    }
+                    if ui.button("Clear").clicked() {
+                        let cmd = if provider.is_empty() {
+                            "/key clear".to_string()
+                        } else {
+                            format!("/key clear {provider}")
+                        };
+                        self.api_key_input.clear();
+                        self.send_prompt_text(cmd);
+                    }
+                });
+            });
+        self.show_key_modal = open;
     }
 
     fn render_permission_modal(&mut self, ctx: &egui::Context) {
@@ -1157,6 +1327,23 @@ fn apply_tool_update(chat: &mut [ChatItem], delta: ToolCallUpdateView) {
     }
 }
 
+fn redact_key_command(text: &str) -> String {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("/key") else {
+        return text.to_string();
+    };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return text.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    match parts.as_slice() {
+        ["/key"] | ["/key", "clear"] | ["/key", "clear", _] => trimmed.to_string(),
+        ["/key", _secret] => "/key [redacted]".to_string(),
+        ["/key", provider, _secret, ..] => format!("/key {provider} [redacted]"),
+        _ => "/key [redacted]".to_string(),
+    }
+}
+
 fn parse_active_docs_range(text: &str) -> Option<(u32, u32)> {
     let active_line = text.lines().find(|line| line.contains("**(active)**"))?;
     let idx = active_line.find("pages ")?;
@@ -1202,11 +1389,535 @@ fn default_agent_command_from_env(env_val: Option<&str>) -> String {
     "sqwakvox-mock-agent".to_string()
 }
 
+pub const BAR_RED: Color32 = Color32::from_rgb(239, 83, 80);
+pub const BAR_GREEN: Color32 = Color32::from_rgb(102, 187, 106);
+pub const BAR_BLUE: Color32 = Color32::from_rgb(79, 195, 247);
+pub const BAR_ORANGE: Color32 = Color32::from_rgb(255, 167, 38);
+pub const BAR_YELLOW: Color32 = Color32::from_rgb(255, 213, 79);
+pub const BAR_PURPLE: Color32 = Color32::from_rgb(186, 104, 200);
+pub const BAR_BROWN: Color32 = Color32::from_rgb(161, 136, 127);
+pub const BAR_TEAL: Color32 = Color32::from_rgb(38, 198, 218);
+pub const BAR_SLATE: Color32 = Color32::from_rgb(120, 130, 145);
+pub const BAR_LIGHT: Color32 = Color32::from_rgb(210, 215, 223);
+pub const BAR_TRACK: Color32 = Color32::from_rgb(100, 110, 125);
+const FENCE_COLOR: Color32 = Color32::from_rgb(130, 140, 155);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarPolarity {
+    Negative,
+    Positive,
+}
+
+/// Add the bundled `Hack` font (which covers `U+2500..=U+25FF` Box Drawing,
+/// Block Elements, and Geometric Shapes) as a fallback for `FontFamily::Proportional`
+/// so block/chart glyphs and UI icons like `◧` do not render as `.notdef` (`□`).
+pub fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    ensure_proportional_hack_fallback(&mut fonts);
+    ctx.set_fonts(fonts);
+}
+
+fn ensure_proportional_hack_fallback(fonts: &mut egui::FontDefinitions) {
+    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        if !proportional.iter().any(|name| name == "Hack") {
+            let insert_idx = proportional
+                .iter()
+                .position(|name| name == "Ubuntu-Light")
+                .map_or(0, |idx| idx + 1);
+            proportional.insert(insert_idx, "Hack".to_string());
+        }
+    }
+}
+
+fn render_chat_text(ui: &mut egui::Ui, text: &str, small: bool) {
+    let default_color = ui.visuals().text_color();
+    let prop_font = if small {
+        egui::TextStyle::Small.resolve(ui.style())
+    } else {
+        egui::TextStyle::Body.resolve(ui.style())
+    };
+    let mono_font = if small {
+        egui::FontId::monospace(prop_font.size)
+    } else {
+        egui::TextStyle::Monospace.resolve(ui.style())
+    };
+    let job = build_chat_layout_job_with_fonts(text, default_color, prop_font, mono_font);
+    ui.label(job);
+}
+
+fn build_chat_layout_job_with_fonts(
+    text: &str,
+    default_color: Color32,
+    prop_font: egui::FontId,
+    mono_font: egui::FontId,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let clean_lines: Vec<String> = raw_lines.iter().map(|line| strip_ansi(line)).collect();
+    let mut in_code_block = false;
+
+    let mut current_format: Option<(egui::FontId, Color32)> = None;
+    let mut buffer = String::new();
+
+    let flush = |job: &mut egui::text::LayoutJob,
+                 buf: &mut String,
+                 fmt: Option<(egui::FontId, Color32)>| {
+        if !buf.is_empty() {
+            if let Some((font_id, color)) = fmt {
+                job.append(
+                    buf,
+                    0.0,
+                    egui::TextFormat {
+                        font_id,
+                        color,
+                        ..Default::default()
+                    },
+                );
+            }
+            buf.clear();
+        }
+    };
+
+    let push_char = |job: &mut egui::text::LayoutJob,
+                     buf: &mut String,
+                     cur_fmt: &mut Option<(egui::FontId, Color32)>,
+                     font_id: &egui::FontId,
+                     color: Color32,
+                     ch: char| {
+        let target = (font_id.clone(), color);
+        if cur_fmt.as_ref() != Some(&target) {
+            flush(job, buf, cur_fmt.clone());
+            *cur_fmt = Some(target);
+        }
+        buf.push(ch);
+    };
+
+    for (line_idx, raw_line) in raw_lines.iter().enumerate() {
+        let clean = &clean_lines[line_idx];
+        let trimmed = clean.trim();
+        let is_fence = trimmed.starts_with("```");
+
+        let next_is_divider = clean_lines
+            .get(line_idx + 1)
+            .is_some_and(|next| is_divider_line(next));
+        let use_mono = in_code_block
+            || is_fence
+            || is_chart_or_table_line(clean)
+            || (next_is_divider && !trimmed.is_empty());
+        let line_font = if use_mono { &mono_font } else { &prop_font };
+
+        if is_fence {
+            for ch in clean.chars() {
+                push_char(
+                    &mut job,
+                    &mut buffer,
+                    &mut current_format,
+                    line_font,
+                    FENCE_COLOR,
+                    ch,
+                );
+            }
+            in_code_block = !in_code_block;
+        } else {
+            append_styled_line(
+                raw_line,
+                clean,
+                in_code_block,
+                default_color,
+                line_font,
+                &mut |ch, color| {
+                    push_char(
+                        &mut job,
+                        &mut buffer,
+                        &mut current_format,
+                        line_font,
+                        color,
+                        ch,
+                    );
+                },
+            );
+        }
+
+        if line_idx + 1 < raw_lines.len() {
+            push_char(
+                &mut job,
+                &mut buffer,
+                &mut current_format,
+                line_font,
+                default_color,
+                '\n',
+            );
+        }
+    }
+
+    flush(&mut job, &mut buffer, current_format);
+    job
+}
+
+fn append_styled_line<F>(
+    raw_line: &str,
+    clean_line: &str,
+    in_code_block: bool,
+    default_color: Color32,
+    _font_id: &egui::FontId,
+    emit: &mut F,
+) where
+    F: FnMut(char, Color32),
+{
+    let parsed = parse_ansi_chars(raw_line);
+    let chars: Vec<char> = parsed.iter().map(|(ch, _)| *ch).collect();
+    let has_primary_filled = chars.iter().copied().any(is_primary_filled_bar_char);
+    let promote_hollow = !has_primary_filled
+        && should_promote_hollow_squares(&chars, clean_line, in_code_block);
+    let line_polarity = detect_line_number_polarity(clean_line);
+    let is_markdown_table_row = clean_line.trim_start().starts_with('|');
+
+    let mut i = 0;
+    while i < chars.len() {
+        let (ch, ansi_color) = parsed[i];
+
+        if let Some((replacement, sym_color)) = explicit_colored_symbol(ch) {
+            emit(replacement, ansi_color.unwrap_or(sym_color));
+            i += 1;
+            continue;
+        }
+
+        if is_bar_run_char(ch, has_primary_filled, promote_hollow) {
+            let run_start = i;
+            while i < chars.len()
+                && explicit_colored_symbol(chars[i]).is_none()
+                && is_bar_run_char(chars[i], has_primary_filled, promote_hollow)
+            {
+                i += 1;
+            }
+            let run_end = i;
+            let run_slice = &chars[run_start..run_end];
+
+            if is_sparkline_run(run_slice) {
+                for &(run_ch, run_ansi) in &parsed[run_start..run_end] {
+                    let spark_color = match run_ch {
+                        '▁' | '▂' => BAR_BLUE,
+                        '▃' | '▄' | '▅' => BAR_TEAL,
+                        '▆' | '▇' | '█' => BAR_GREEN,
+                        _ => BAR_BLUE,
+                    };
+                    emit(run_ch, run_ansi.unwrap_or(spark_color));
+                }
+                continue;
+            }
+
+            let touch_left_of_axis = matches!(chars.get(run_end), Some('|' | '│'))
+                && (run_start == 0 || !matches!(chars.get(run_start - 1), Some('|' | '│')))
+                && (!is_markdown_table_row
+                    || chars.get(run_end + 1).is_some_and(|&next| {
+                        is_bar_run_char(next, has_primary_filled, promote_hollow)
+                            || explicit_colored_symbol(next).is_some()
+                    })
+                    || line_polarity == Some(BarPolarity::Negative));
+
+            let touch_right_of_axis = run_start > 0
+                && matches!(chars.get(run_start - 1), Some('|' | '│'))
+                && !matches!(chars.get(run_end), Some('|' | '│'))
+                && (!is_markdown_table_row
+                    || run_start >= 2 && chars[run_start - 2] != ' '
+                    || line_polarity == Some(BarPolarity::Positive));
+
+            let run_color = if touch_left_of_axis {
+                BAR_RED
+            } else if touch_right_of_axis {
+                BAR_GREEN
+            } else {
+                match line_polarity {
+                    Some(BarPolarity::Negative) => BAR_RED,
+                    Some(BarPolarity::Positive) => BAR_GREEN,
+                    None => BAR_BLUE,
+                }
+            };
+
+            for &(run_ch, run_ansi) in &parsed[run_start..run_end] {
+                if is_hollow_or_shade_track(run_ch) {
+                    if has_primary_filled {
+                        emit(run_ch, run_ansi.unwrap_or(BAR_TRACK));
+                    } else if is_hollow_square(run_ch) && promote_hollow {
+                        emit('█', run_ansi.unwrap_or(run_color));
+                    } else {
+                        emit(run_ch, run_ansi.unwrap_or(run_color));
+                    }
+                } else {
+                    emit(run_ch, run_ansi.unwrap_or(run_color));
+                }
+            }
+            continue;
+        }
+
+        emit(ch, ansi_color.unwrap_or(default_color));
+        i += 1;
+    }
+}
+
+fn explicit_colored_symbol(ch: char) -> Option<(char, Color32)> {
+    match ch {
+        // Colored emoji squares (U+1F7E5..U+1F7EB, U+2B1B, U+2B1C)
+        '🟥' => Some(('█', BAR_RED)),
+        '🟧' => Some(('█', BAR_ORANGE)),
+        '🟨' => Some(('█', BAR_YELLOW)),
+        '🟩' => Some(('█', BAR_GREEN)),
+        '🟦' => Some(('█', BAR_BLUE)),
+        '🟪' => Some(('█', BAR_PURPLE)),
+        '🟫' => Some(('█', BAR_BROWN)),
+        '⬛' => Some(('█', BAR_SLATE)),
+        '⬜' => Some(('█', BAR_LIGHT)),
+        // Colored emoji circles (U+1F534, U+1F535, U+1F7E0..U+1F7E4, U+26AA, U+26AB)
+        '🔴' => Some(('●', BAR_RED)),
+        '🟠' => Some(('●', BAR_ORANGE)),
+        '🟡' => Some(('●', BAR_YELLOW)),
+        '🟢' => Some(('●', BAR_GREEN)),
+        '🔵' => Some(('●', BAR_BLUE)),
+        '🟣' => Some(('●', BAR_PURPLE)),
+        '🟤' => Some(('●', BAR_BROWN)),
+        '⚫' => Some(('●', BAR_SLATE)),
+        '⚪' => Some(('●', BAR_LIGHT)),
+        // Check / cross symbols missing from bundled fonts
+        '✓' => Some(('✔', BAR_GREEN)),
+        '✗' | '✘' => Some(('✖', BAR_RED)),
+        _ => None,
+    }
+}
+
+fn is_primary_filled_bar_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '█'
+            | '▉'
+            | '▊'
+            | '▋'
+            | '▌'
+            | '▍'
+            | '▎'
+            | '▏'
+            | '▐'
+            | '▀'
+            | '▁'..='▇'
+            | '▓'
+            | '■'
+            | '▪'
+            | '▬'
+            | '▰'
+            | '▮'
+            | '◼'
+            | '◾'
+    )
+}
+
+fn is_hollow_square(ch: char) -> bool {
+    matches!(ch, '□' | '▫' | '▱' | '▯' | '◻' | '◽' | '\u{FFFD}')
+}
+
+fn is_hollow_or_shade_track(ch: char) -> bool {
+    is_hollow_square(ch) || matches!(ch, '░' | '▒')
+}
+
+fn is_bar_run_char(ch: char, has_primary_filled: bool, promote_hollow: bool) -> bool {
+    is_primary_filled_bar_char(ch)
+        || matches!(ch, '░' | '▒')
+        || (is_hollow_square(ch) && (has_primary_filled || promote_hollow))
+}
+
+fn should_promote_hollow_squares(chars: &[char], clean_line: &str, in_code_block: bool) -> bool {
+    let hollow_count = chars.iter().copied().filter(|&c| is_hollow_square(c)).count();
+    if hollow_count == 0 {
+        return false;
+    }
+    for idx in 0..chars.len() {
+        if !is_hollow_square(chars[idx]) {
+            continue;
+        }
+        // Consecutive sequence of 2+ hollow squares (e.g. `□□`)
+        if idx + 1 < chars.len() && is_hollow_square(chars[idx + 1]) {
+            return true;
+        }
+        // Immediately adjacent to an axis pipe (e.g. `□|` or `|□`)
+        let prev_is_pipe = idx > 0 && matches!(chars[idx - 1], '|' | '│');
+        let next_is_pipe = idx + 1 < chars.len() && matches!(chars[idx + 1], '|' | '│');
+        if prev_is_pipe || next_is_pipe {
+            return true;
+        }
+    }
+    let trimmed = clean_line.trim_start();
+    let is_leading_checkbox = trimmed.starts_with(|c| is_hollow_square(c))
+        || trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .is_some_and(|rest| rest.starts_with(|c| is_hollow_square(c)));
+    !is_leading_checkbox && (clean_line.contains('%') || in_code_block)
+}
+
+fn is_sparkline_run(run: &[char]) -> bool {
+    if !run.iter().all(|&c| matches!(c, '▁'..='█')) {
+        return false;
+    }
+    let has_sub_full = run.iter().any(|&c| matches!(c, '▁'..='▆'));
+    if !has_sub_full {
+        return false;
+    }
+    if run.len() == 1 {
+        return true;
+    }
+    let first = run[0];
+    run.iter().any(|&c| c != first)
+}
+
+fn detect_line_number_polarity(line: &str) -> Option<BarPolarity> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut has_neg = false;
+    let mut has_pos = false;
+
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '-' | '−' | '+') {
+            let valid_boundary = i == 0
+                || matches!(
+                    chars[i - 1],
+                    ' ' | '\t' | '(' | '[' | '|' | '│' | ':' | '='
+                );
+            if !valid_boundary {
+                continue;
+            }
+            let mut next_idx = i + 1;
+            if next_idx < chars.len() && matches!(chars[next_idx], '$' | '€' | '£' | '¥') {
+                next_idx += 1;
+            }
+            if next_idx < chars.len() && chars[next_idx].is_ascii_digit() {
+                if ch == '+' {
+                    has_pos = true;
+                } else {
+                    has_neg = true;
+                }
+            }
+        }
+    }
+
+    match (has_neg, has_pos) {
+        (true, false) => Some(BarPolarity::Negative),
+        (false, true) => Some(BarPolarity::Positive),
+        _ => None,
+    }
+}
+
+fn is_divider_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().count() < 4 {
+        return false;
+    }
+    let dash_count = trimmed
+        .chars()
+        .filter(|&c| matches!(c, '-' | '=' | '─' | '═'))
+        .count();
+    dash_count >= 4
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '=' | '─' | '═' | '+' | '|' | '│' | '┼' | '╬' | ':' | ' '))
+}
+
+fn is_chart_or_table_line(line: &str) -> bool {
+    if is_divider_line(line) {
+        return true;
+    }
+    if line.chars().any(|c| {
+        matches!(c, '\u{2500}'..='\u{259F}')
+            || is_primary_filled_bar_char(c)
+            || is_hollow_square(c)
+            || explicit_colored_symbol(c).is_some()
+    }) {
+        return true;
+    }
+    let trimmed = line.trim();
+    (trimmed.contains('|') || trimmed.contains('│'))
+        && (trimmed.starts_with('|') || trimmed.starts_with('│') || trimmed.contains("  "))
+}
+
+fn strip_ansi(input: &str) -> String {
+    parse_ansi_chars(input).into_iter().map(|(c, _)| c).collect()
+}
+
+fn parse_ansi_chars(input: &str) -> Vec<(char, Option<Color32>)> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut active_color: Option<Color32> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next(); // consume '['
+            let mut params = String::new();
+            let mut final_byte = None;
+            while let Some(&c) = chars.peek() {
+                let _ = chars.next();
+                if ('@'..='~').contains(&c) {
+                    final_byte = Some(c);
+                    break;
+                }
+                params.push(c);
+            }
+            if final_byte == Some('m') {
+                apply_sgr_params(&params, &mut active_color);
+            }
+            continue;
+        }
+        if matches!(ch, '\u{FE0E}' | '\u{FE0F}') {
+            continue;
+        }
+        out.push((ch, active_color));
+    }
+    out
+}
+
+fn apply_sgr_params(params: &str, active_color: &mut Option<Color32>) {
+    if params.is_empty() {
+        *active_color = None;
+        return;
+    }
+    let nums: Vec<u16> = params
+        .split(';')
+        .filter_map(|p| p.trim().parse::<u16>().ok())
+        .collect();
+    let mut i = 0;
+    while i < nums.len() {
+        match nums[i] {
+            0 | 39 => *active_color = None,
+            31 | 91 => *active_color = Some(BAR_RED),
+            32 | 92 => *active_color = Some(BAR_GREEN),
+            33 | 93 => *active_color = Some(BAR_YELLOW),
+            34 | 94 => *active_color = Some(BAR_BLUE),
+            35 | 95 => *active_color = Some(BAR_PURPLE),
+            36 | 96 => *active_color = Some(BAR_TEAL),
+            37 | 97 => *active_color = Some(BAR_LIGHT),
+            90 => *active_color = Some(BAR_SLATE),
+            38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
+                *active_color = Some(Color32::from_rgb(
+                    nums[i + 2] as u8,
+                    nums[i + 3] as u8,
+                    nums[i + 4] as u8,
+                ));
+                i += 5;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{default_agent_command_from_env, format_open_command, parse_active_docs_range};
+    use eframe::egui::{self, Color32, FontFamily, FontId};
+
+    use super::{
+        BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, build_chat_layout_job_with_fonts,
+        default_agent_command_from_env, ensure_proportional_hack_fallback, format_open_command,
+        parse_active_docs_range, redact_key_command,
+    };
 
     #[test]
     fn default_agent_command_prefers_env_override() {
@@ -1240,5 +1951,108 @@ mod tests {
         assert_eq!(parse_active_docs_range(sample), Some((1, 7)));
         assert_eq!(parse_active_docs_range("1. **(active)** `a.pdf` — pages 5/10"), Some((5, 5)));
         assert_eq!(parse_active_docs_range("No active docs"), None);
+    }
+
+    #[test]
+    fn redact_key_command_hides_secrets_but_preserves_status_and_clear() {
+        assert_eq!(redact_key_command("/key"), "/key");
+        assert_eq!(redact_key_command("/key clear"), "/key clear");
+        assert_eq!(
+            redact_key_command("/key clear anthropic"),
+            "/key clear anthropic"
+        );
+        assert_eq!(redact_key_command("/key sk-ant-secret"), "/key [redacted]");
+        assert_eq!(
+            redact_key_command("/key anthropic sk-ant-secret"),
+            "/key anthropic [redacted]"
+        );
+        assert_eq!(redact_key_command("/page 3"), "/page 3");
+    }
+
+    #[test]
+    fn proportional_font_family_includes_hack_fallback_for_block_glyphs() {
+        let mut fonts = egui::FontDefinitions::default();
+        ensure_proportional_hack_fallback(&mut fonts);
+        let proportional = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("proportional family");
+        assert!(proportional.iter().any(|name| name == "Hack"));
+    }
+
+    #[test]
+    fn bar_chart_colors_diverging_unicode_and_hollow_square_bars() {
+        let chart = "\
+### **2. Bar Chart (% Change of Key Operating Items & Totals)**
+
+```text
+Item                   % Change   Chart (Decreases < 0% | Increases > 0%)
+-------------------------------------------------------------------------
+Cash & cash equivalents  -37.58%  □□□□□□□□□□|
+Motor vehicles            -4.08%           □|
+Reserves                   0.00%            |
+Other current assets      +6.53%            |□□
+Employee provisions (Non-Current) +12.00%   |████████
+```";
+        let default_color = Color32::WHITE;
+        let prop_font = FontId::proportional(14.0);
+        let mono_font = FontId::monospace(14.0);
+        let job = build_chat_layout_job_with_fonts(
+            chart,
+            default_color,
+            prop_font,
+            mono_font.clone(),
+        );
+
+        let colored_spans: Vec<(&str, Color32, FontFamily)> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.color == BAR_RED || s.format.color == BAR_GREEN)
+            .map(|s| {
+                (
+                    &job.text[s.byte_range.clone()],
+                    s.format.color,
+                    s.format.font_id.family.clone(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            colored_spans,
+            vec![
+                ("██████████", BAR_RED, FontFamily::Monospace),
+                ("█", BAR_RED, FontFamily::Monospace),
+                ("██", BAR_GREEN, FontFamily::Monospace),
+                ("████████", BAR_GREEN, FontFamily::Monospace),
+            ]
+        );
+    }
+
+    #[test]
+    fn bar_chart_maps_colored_emoji_squares_and_progress_tracks() {
+        let sample = "Decrease 🟥🟥🟥| and Increase |🟩🟩🟩 plus progress ████░░░░ 50%";
+        let job = build_chat_layout_job_with_fonts(
+            sample,
+            Color32::WHITE,
+            FontId::proportional(14.0),
+            FontId::monospace(14.0),
+        );
+
+        let spans: Vec<(&str, Color32)> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.color != Color32::WHITE)
+            .map(|s| (&job.text[s.byte_range.clone()], s.format.color))
+            .collect();
+
+        assert_eq!(
+            spans,
+            vec![
+                ("███", BAR_RED),
+                ("███", BAR_GREEN),
+                ("████", BAR_BLUE),
+                ("░░░░", BAR_TRACK),
+            ]
+        );
     }
 }

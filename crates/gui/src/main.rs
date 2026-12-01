@@ -23,6 +23,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Sqwakvox",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::PresenterApp::new(initial_doc)))),
+        Box::new(move |cc| {
+            app::configure_fonts(&cc.egui_ctx);
+            Ok(Box::new(app::PresenterApp::new(initial_doc)))
+        }),
     )
 }
