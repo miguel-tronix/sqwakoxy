@@ -1,7 +1,7 @@
 //! Main application state and egui layout for the Sqwakvox ACP Presenter.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
@@ -29,6 +29,79 @@ enum SyncKind {
     Page,
     More,
     Docs,
+    UserDocCommand,
+    UserClose,
+}
+
+struct OpenDocument {
+    info: DocInfo,
+    current_page: u32,
+    dpi: u32,
+    rendered_page: Option<PageRender>,
+    page_texture: Option<TextureHandle>,
+    highlight_rect: Option<RectView>,
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    active_hit: Option<usize>,
+    loaded_page_range: Option<(u32, u32)>,
+}
+
+impl OpenDocument {
+    fn new(info: DocInfo, dpi: u32, initial_page: u32) -> Self {
+        let clamped = initial_page.clamp(1, info.page_count.max(1));
+        Self {
+            info,
+            current_page: clamped,
+            dpi,
+            rendered_page: None,
+            page_texture: None,
+            highlight_rect: None,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            active_hit: None,
+            loaded_page_range: None,
+        }
+    }
+
+    fn status_summary(&self) -> String {
+        format!("{} ({} pages)", self.info.title, self.info.page_count)
+    }
+
+    fn hover_summary(&self) -> String {
+        let mut lines = vec![
+            self.info.title.clone(),
+            self.info.path.display().to_string(),
+            format!("Page {} of {}", self.current_page, self.info.page_count),
+        ];
+        if let Some((start, end)) = self.loaded_page_range {
+            if start == end {
+                lines.push(format!("Agent context: page {start}"));
+            } else {
+                lines.push(format!("Agent context: pages {start}-{end}"));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingLoad {
+    path: PathBuf,
+    sync_to_agent: bool,
+    activate: bool,
+    initial_page: u32,
+    initial_highlight: Option<RectView>,
+    initial_loaded_range: Option<(u32, u32)>,
+    quiet_on_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentDocEntry {
+    index: usize,
+    name: String,
+    path: Option<PathBuf>,
+    active: bool,
+    page_range: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,18 +126,15 @@ pub struct PresenterApp {
     // Document engine
     doc_service: DocService,
     doc_events: Receiver<DocEvent>,
-    doc_info: Option<DocInfo>,
-    current_page: u32,
+    open_docs: Vec<OpenDocument>,
+    active_doc_id: Option<DocId>,
     page_input: String,
-    dpi: u32,
-    rendered_page: Option<PageRender>,
-    page_texture: Option<TextureHandle>,
-    highlight_rect: Option<RectView>,
-    search_query: String,
-    search_hits: Vec<SearchHit>,
-    active_hit: Option<usize>,
+    default_dpi: u32,
     selection_snippet: String,
     doc_status: String,
+    pending_loads: HashMap<u64, PendingLoad>,
+    pending_searches: HashMap<u64, DocId>,
+    locally_closed_paths: HashSet<PathBuf>,
 
     // ACP client
     agent_command: String,
@@ -79,12 +149,12 @@ pub struct PresenterApp {
     plan: Vec<PlanEntryView>,
     subagents: Vec<SubagentView>,
     turn_active: bool,
-    loaded_page_range: Option<(u32, u32)>,
-    pending_sync_open: Option<PathBuf>,
-    pending_sync_page: Option<(u32, Option<MoreDirection>)>,
+    turn_chat_start: usize,
+    pending_sync_opens: VecDeque<PathBuf>,
+    pending_sync_activate: Option<PathBuf>,
+    pending_sync_page: Option<(DocId, u32, Option<MoreDirection>)>,
     pending_sync_docs: bool,
     active_sync_kind: Option<SyncKind>,
-    suppress_next_open_sync: bool,
 
     // Chat & interactive prompts
     prompt_input: String,
@@ -102,7 +172,13 @@ pub struct PresenterApp {
 }
 
 impl PresenterApp {
-    pub fn new(initial_doc: Option<PathBuf>) -> Self {
+    pub fn new(initial_docs: Vec<PathBuf>) -> Self {
+        let mut app = Self::new_disconnected(initial_docs);
+        app.connect_agent();
+        app
+    }
+
+    fn new_disconnected(initial_docs: Vec<PathBuf>) -> Self {
         let (doc_service, doc_events) = DocService::spawn();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let default_agent = default_agent_command();
@@ -110,18 +186,15 @@ impl PresenterApp {
         let mut app = Self {
             doc_service,
             doc_events,
-            doc_info: None,
-            current_page: 1,
+            open_docs: Vec::new(),
+            active_doc_id: None,
             page_input: "1".to_string(),
-            dpi: 120,
-            rendered_page: None,
-            page_texture: None,
-            highlight_rect: None,
-            search_query: String::new(),
-            search_hits: Vec::new(),
-            active_hit: None,
+            default_dpi: 120,
             selection_snippet: String::new(),
             doc_status: "No document loaded".to_string(),
+            pending_loads: HashMap::new(),
+            pending_searches: HashMap::new(),
+            locally_closed_paths: HashSet::new(),
             agent_command: default_agent,
             workspace_cwd: cwd,
             acp: None,
@@ -134,12 +207,12 @@ impl PresenterApp {
             plan: Vec::new(),
             subagents: Vec::new(),
             turn_active: false,
-            loaded_page_range: None,
-            pending_sync_open: None,
+            turn_chat_start: 0,
+            pending_sync_opens: VecDeque::new(),
+            pending_sync_activate: None,
             pending_sync_page: None,
             pending_sync_docs: false,
             active_sync_kind: None,
-            suppress_next_open_sync: false,
             prompt_input: String::new(),
             focus_prompt_input: false,
             chat: Vec::new(),
@@ -154,11 +227,89 @@ impl PresenterApp {
             api_key_input: String::new(),
         };
 
-        if let Some(path) = initial_doc {
+        for path in initial_docs {
             app.load_document(path);
         }
-        app.connect_agent();
         app
+    }
+
+    fn active_doc(&self) -> Option<&OpenDocument> {
+        let active_id = self.active_doc_id.as_ref()?;
+        self.open_docs.iter().find(|doc| &doc.info.doc_id == active_id)
+    }
+
+    fn active_doc_mut(&mut self) -> Option<&mut OpenDocument> {
+        let active_id = self.active_doc_id.as_ref()?;
+        self.open_docs
+            .iter_mut()
+            .find(|doc| &doc.info.doc_id == active_id)
+    }
+
+    fn doc_by_id(&self, doc_id: &DocId) -> Option<&OpenDocument> {
+        self.open_docs.iter().find(|doc| &doc.info.doc_id == doc_id)
+    }
+
+    fn doc_by_id_mut(&mut self, doc_id: &DocId) -> Option<&mut OpenDocument> {
+        self.open_docs
+            .iter_mut()
+            .find(|doc| &doc.info.doc_id == doc_id)
+    }
+
+    fn find_doc_by_path(&self, path: &Path) -> Option<DocId> {
+        let target = canonical_or_raw(path);
+        self.open_docs
+            .iter()
+            .find(|doc| doc.info.path == target || canonical_or_raw(&doc.info.path) == target)
+            .map(|doc| doc.info.doc_id.clone())
+    }
+
+    fn find_doc_for_agent_entry(&self, entry: &AgentDocEntry) -> Option<DocId> {
+        if let Some(path) = &entry.path {
+            if let Some(doc_id) = self.find_doc_by_path(path) {
+                return Some(doc_id);
+            }
+        }
+        let by_filename: Vec<&OpenDocument> = self
+            .open_docs
+            .iter()
+            .filter(|doc| {
+                doc.info
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name == entry.name)
+            })
+            .collect();
+        if by_filename.len() == 1 {
+            return Some(by_filename[0].info.doc_id.clone());
+        }
+        let by_title: Vec<&OpenDocument> = self
+            .open_docs
+            .iter()
+            .filter(|doc| doc.info.title == entry.name)
+            .collect();
+        if by_title.len() == 1 {
+            return Some(by_title[0].info.doc_id.clone());
+        }
+        None
+    }
+
+    fn is_path_loading(&self, canonical_path: &Path) -> bool {
+        self.pending_loads
+            .values()
+            .any(|pending| canonical_or_raw(&pending.path) == canonical_path)
+    }
+
+    fn reset_agent_doc_sync(&mut self) {
+        for doc in &mut self.open_docs {
+            doc.loaded_page_range = None;
+        }
+        self.locally_closed_paths.clear();
+        self.pending_sync_opens.clear();
+        self.pending_sync_activate = self.active_doc().map(|doc| doc.info.path.clone());
+        self.pending_sync_page = None;
+        self.pending_sync_docs = false;
+        self.active_sync_kind = None;
     }
 
     fn connect_agent(&mut self) {
@@ -173,11 +324,8 @@ impl PresenterApp {
         self.plan.clear();
         self.subagents.clear();
         self.turn_active = false;
-        self.loaded_page_range = None;
-        self.pending_sync_open = self.doc_info.as_ref().map(|d| d.path.clone());
-        self.pending_sync_page = None;
-        self.pending_sync_docs = false;
-        self.active_sync_kind = None;
+        self.turn_chat_start = self.chat.len();
+        self.reset_agent_doc_sync();
         self.pending_permissions.clear();
         self.pending_elicitations.clear();
 
@@ -186,35 +334,197 @@ impl PresenterApp {
         self.acp_status = "Connecting...".to_string();
     }
 
+    fn open_file_dialog(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter(
+                "Documents",
+                &[
+                    "pdf", "md", "markdown", "txt", "rst", "json", "toml", "yaml",
+                ],
+            )
+            .pick_files()
+        {
+            for path in paths {
+                self.load_document(path);
+            }
+        }
+    }
+
     fn load_document(&mut self, path: PathBuf) {
-        self.doc_status = format!("Loading {}...", path.display());
-        self.doc_service.load(next_request_id(), path);
+        let canon = canonical_or_raw(&path);
+        self.locally_closed_paths.remove(&canon);
+
+        if let Some(existing_id) = self.find_doc_by_path(&path) {
+            self.activate_document(&existing_id, true);
+            return;
+        }
+        if let Some(pending) = self
+            .pending_loads
+            .values_mut()
+            .find(|pending| canonical_or_raw(&pending.path) == canon)
+        {
+            pending.activate = true;
+            pending.sync_to_agent = true;
+            pending.quiet_on_error = false;
+            return;
+        }
+
+        self.load_document_with_options(PendingLoad {
+            path,
+            sync_to_agent: true,
+            activate: true,
+            initial_page: 1,
+            initial_highlight: None,
+            initial_loaded_range: None,
+            quiet_on_error: false,
+        });
+    }
+
+    fn load_document_with_options(&mut self, pending: PendingLoad) {
+        if !pending.quiet_on_error {
+            self.doc_status = format!("Loading {}...", pending.path.display());
+        }
+        let request_id = next_request_id();
+        let path = pending.path.clone();
+        self.pending_loads.insert(request_id, pending);
+        self.doc_service.load(request_id, path);
+    }
+
+    fn queue_sync_open(&mut self, path: PathBuf) {
+        if !self.pending_sync_opens.iter().any(|queued| queued == &path) {
+            self.pending_sync_opens.push_back(path.clone());
+        }
+        if self.pending_sync_activate.as_ref() == Some(&path) {
+            self.pending_sync_activate = None;
+        }
+    }
+
+    fn activate_document(&mut self, doc_id: &DocId, sync_to_agent: bool) {
+        let Some((current_page, doc_path, status_summary, needs_render, loaded_range)) =
+            self.doc_by_id(doc_id).map(|doc| {
+                (
+                    doc.current_page,
+                    doc.info.path.clone(),
+                    doc.status_summary(),
+                    doc.rendered_page.is_none(),
+                    doc.loaded_page_range,
+                )
+            })
+        else {
+            return;
+        };
+
+        let already_active = self.active_doc_id.as_ref() == Some(doc_id);
+        self.active_doc_id = Some(doc_id.clone());
+        self.page_input = current_page.to_string();
+        self.doc_status = status_summary;
+
+        if needs_render {
+            self.seek_and_render(doc_id, current_page);
+        }
+
+        if sync_to_agent && !already_active {
+            self.pending_sync_activate = Some(doc_path);
+            let page_already_loaded = loaded_range
+                .is_some_and(|(start, end)| (start..=end).contains(&current_page));
+            if !page_already_loaded && (current_page > 1 || loaded_range.is_some()) {
+                self.pending_sync_page = Some((doc_id.clone(), current_page, None));
+            } else {
+                self.pending_sync_page = None;
+            }
+        }
+    }
+
+    fn close_document(&mut self, doc_id: &DocId, record_locally_closed: bool) {
+        let Some(idx) = self
+            .open_docs
+            .iter()
+            .position(|doc| &doc.info.doc_id == doc_id)
+        else {
+            return;
+        };
+        let removed = self.open_docs.remove(idx);
+        let removed_canon = canonical_or_raw(&removed.info.path);
+        if record_locally_closed {
+            self.locally_closed_paths.insert(removed_canon.clone());
+        }
+        self.pending_sync_opens
+            .retain(|path| canonical_or_raw(path) != removed_canon);
+        if self
+            .pending_sync_activate
+            .as_ref()
+            .is_some_and(|path| canonical_or_raw(path) == removed_canon)
+        {
+            self.pending_sync_activate = None;
+        }
+        if self
+            .pending_sync_page
+            .as_ref()
+            .is_some_and(|(pending_id, _, _)| pending_id == doc_id)
+        {
+            self.pending_sync_page = None;
+        }
+        self.pending_searches.retain(|_, id| id != doc_id);
+        self.doc_service.close(next_request_id(), doc_id.clone());
+
+        if self.active_doc_id.as_ref() == Some(doc_id) {
+            if let Some(next_id) = self
+                .open_docs
+                .get(idx.min(self.open_docs.len().saturating_sub(1)))
+                .map(|doc| doc.info.doc_id.clone())
+            {
+                self.activate_document(&next_id, record_locally_closed);
+            } else {
+                self.active_doc_id = None;
+                self.page_input = "1".to_string();
+                self.doc_status = "No document loaded".to_string();
+            }
+        }
     }
 
     fn seek_and_render(&mut self, doc_id: &DocId, page: u32) {
-        self.current_page = page;
-        self.page_input = page.to_string();
-        self.highlight_rect = None;
+        let Some((clamped, dpi)) = self.doc_by_id_mut(doc_id).map(|doc| {
+            let clamped = page.clamp(1, doc.info.page_count.max(1));
+            doc.current_page = clamped;
+            doc.highlight_rect = None;
+            (clamped, doc.dpi)
+        }) else {
+            return;
+        };
+        if self.active_doc_id.as_ref() == Some(doc_id) {
+            self.page_input = clamped.to_string();
+        }
         self.doc_service
-            .seek(next_request_id(), doc_id.clone(), page);
+            .seek(next_request_id(), doc_id.clone(), clamped);
         self.doc_service.view_page(
             next_request_id(),
             doc_id.clone(),
-            page,
-            self.dpi,
+            clamped,
+            dpi,
             PageFormat::Rgba,
         );
     }
 
     fn navigate_to_page(&mut self, doc_id: &DocId, page: u32, sequential: bool) {
-        let prev_page = self.current_page;
+        let Some((prev_page, loaded_page_range)) = self
+            .doc_by_id(doc_id)
+            .map(|doc| (doc.current_page, doc.loaded_page_range))
+        else {
+            return;
+        };
         self.seek_and_render(doc_id, page);
         if page == prev_page {
             return;
         }
-        if let Some((start, end)) = self.loaded_page_range {
+        if let Some((start, end)) = loaded_page_range {
             if (start..=end).contains(&page) {
-                self.pending_sync_page = None;
+                if self
+                    .pending_sync_page
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id == doc_id)
+                {
+                    self.pending_sync_page = None;
+                }
                 return;
             }
         }
@@ -227,7 +537,7 @@ impl PresenterApp {
         } else {
             None
         };
-        self.pending_sync_page = Some((page, direction));
+        self.pending_sync_page = Some((doc_id.clone(), page, direction));
     }
 
     fn has_command(&self, name: &str) -> bool {
@@ -238,17 +548,34 @@ impl PresenterApp {
         if self.session_id.is_none() || self.turn_active {
             return;
         }
-        if let Some(path) = self.pending_sync_open.as_ref() {
+        if let Some(path) = self.pending_sync_opens.front().cloned() {
             if self.has_command("open") {
-                let cmd = format_open_command(path);
-                self.pending_sync_open = None;
-                self.loaded_page_range = None;
+                self.pending_sync_opens.pop_front();
+                if self.pending_sync_activate.as_ref() == Some(&path) {
+                    self.pending_sync_activate = None;
+                }
                 self.pending_sync_docs = false;
-                if matches!(self.pending_sync_page, Some((1, _))) {
+                if self.pending_sync_page.as_ref().is_some_and(|(id, page, _)| {
+                    *page == 1 && self.find_doc_by_path(&path).as_ref() == Some(id)
+                }) {
                     self.pending_sync_page = None;
                 }
                 self.active_sync_kind = Some(SyncKind::Open);
-                self.send_prompt_text(cmd);
+                self.send_prompt_text(format_open_command(&path));
+                return;
+            }
+        }
+        if let Some(path) = self.pending_sync_activate.clone() {
+            if self.has_command("open") {
+                self.pending_sync_activate = None;
+                self.pending_sync_docs = false;
+                if self.pending_sync_page.as_ref().is_some_and(|(id, page, _)| {
+                    *page == 1 && self.find_doc_by_path(&path).as_ref() == Some(id)
+                }) {
+                    self.pending_sync_page = None;
+                }
+                self.active_sync_kind = Some(SyncKind::Open);
+                self.send_prompt_text(format_open_command(&path));
                 return;
             }
         }
@@ -258,8 +585,15 @@ impl PresenterApp {
             self.send_prompt_text("/docs".to_string());
             return;
         }
-        if let Some((page, direction)) = self.pending_sync_page {
-            if let Some((start, end)) = self.loaded_page_range {
+        if let Some((doc_id, page, direction)) = self.pending_sync_page.clone() {
+            if self.active_doc_id.as_ref() != Some(&doc_id) {
+                self.pending_sync_page = None;
+                return;
+            }
+            if let Some((start, end)) = self
+                .doc_by_id(&doc_id)
+                .and_then(|doc| doc.loaded_page_range)
+            {
                 if (start..=end).contains(&page) {
                     self.pending_sync_page = None;
                     return;
@@ -286,67 +620,139 @@ impl PresenterApp {
         }
     }
 
-    fn poll_doc_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.doc_events.try_recv() {
-            match event.result {
-                Ok(DocResponse::Loaded(info)) => {
-                    let doc_id = info.doc_id.clone();
-                    let doc_path = info.path.clone();
-                    self.doc_status = format!("{} ({} pages)", info.title, info.page_count);
-                    self.doc_info = Some(info);
-                    self.search_hits.clear();
-                    self.active_hit = None;
-                    self.seek_and_render(&doc_id, 1);
-                    if self.suppress_next_open_sync {
-                        self.suppress_next_open_sync = false;
-                    } else {
-                        self.loaded_page_range = None;
-                        self.pending_sync_open = Some(doc_path);
-                        self.pending_sync_page = None;
+    fn handle_doc_event(&mut self, event: DocEvent, ctx: Option<&egui::Context>) {
+        match event.result {
+            Ok(DocResponse::Loaded(info)) => {
+                let pending = self.pending_loads.remove(&event.request_id);
+                let sync_to_agent = pending.as_ref().is_none_or(|p| p.sync_to_agent);
+                let activate = pending.as_ref().is_none_or(|p| p.activate);
+                let initial_page = pending.as_ref().map_or(1, |p| p.initial_page);
+                let initial_highlight = pending.as_ref().and_then(|p| p.initial_highlight.clone());
+                let initial_loaded_range = pending.as_ref().and_then(|p| p.initial_loaded_range);
+
+                let doc_path = info.path.clone();
+                self.locally_closed_paths
+                    .remove(&canonical_or_raw(&doc_path));
+
+                if let Some(existing_id) = self.find_doc_by_path(&doc_path) {
+                    // Deduplicate concurrent loads of the same file.
+                    self.doc_service.close(next_request_id(), info.doc_id);
+                    if let Some(range) = initial_loaded_range {
+                        if let Some(doc) = self.doc_by_id_mut(&existing_id) {
+                            doc.loaded_page_range = Some(range);
+                        }
+                    }
+                    if activate || self.active_doc_id.is_none() {
+                        self.activate_document(&existing_id, sync_to_agent);
+                    }
+                    if initial_page > 1 || initial_highlight.is_some() {
+                        self.seek_and_render(&existing_id, initial_page);
+                        if let Some(doc) = self.doc_by_id_mut(&existing_id) {
+                            doc.highlight_rect = initial_highlight;
+                        }
+                    }
+                    return;
+                }
+
+                let doc_id = info.doc_id.clone();
+                let mut doc = OpenDocument::new(info, self.default_dpi, initial_page);
+                doc.loaded_page_range = initial_loaded_range;
+                let target_page = doc.current_page;
+                let status_summary = doc.status_summary();
+                self.open_docs.push(doc);
+
+                if activate || self.active_doc_id.is_none() {
+                    self.active_doc_id = Some(doc_id.clone());
+                    self.page_input = target_page.to_string();
+                    self.doc_status = status_summary;
+                }
+
+                self.seek_and_render(&doc_id, target_page);
+                if initial_highlight.is_some() {
+                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                        doc.highlight_rect = initial_highlight;
                     }
                 }
-                Ok(DocResponse::Closed) => {
-                    self.doc_info = None;
-                    self.rendered_page = None;
-                    self.page_texture = None;
-                    self.doc_status = "No document loaded".to_string();
+
+                if sync_to_agent {
+                    self.queue_sync_open(doc_path);
+                    self.pending_sync_page = None;
                 }
-                Ok(DocResponse::Seeked(seek)) => {
-                    self.current_page = seek.current_page;
+            }
+            Ok(DocResponse::Closed(doc_id)) => {
+                // Close already removes the document eagerly on UI click; keep
+                // this idempotent if closed from another path.
+                if self.doc_by_id(&doc_id).is_some() {
+                    self.close_document(&doc_id, false);
+                }
+            }
+            Ok(DocResponse::Seeked(seek)) => {
+                if let Some(doc) = self.doc_by_id_mut(&seek.doc_id) {
+                    doc.current_page = seek.current_page;
+                }
+                if self.active_doc_id.as_ref() == Some(&seek.doc_id) {
                     self.page_input = seek.current_page.to_string();
                 }
-                Ok(DocResponse::Page(render)) => {
-                    if let Some(rgba) = &render.rgba {
-                        if render.width > 0 && render.height > 0 {
+            }
+            Ok(DocResponse::Page(render)) => {
+                let doc_id = render.doc_id.clone();
+                let Some(doc) = self.doc_by_id_mut(&doc_id) else {
+                    return;
+                };
+                if render.page != doc.current_page && doc.rendered_page.is_some() {
+                    return;
+                }
+                if let Some(rgba) = &render.rgba {
+                    if render.width > 0 && render.height > 0 {
+                        if let Some(ctx) = ctx {
                             let image = ColorImage::from_rgba_unmultiplied(
                                 [render.width as usize, render.height as usize],
                                 rgba,
                             );
-                            self.page_texture = Some(ctx.load_texture(
-                                "sqwakvox-doc-page",
+                            doc.page_texture = Some(ctx.load_texture(
+                                format!("sqwakvox-doc-page-{}", doc_id),
                                 image,
                                 TextureOptions::LINEAR,
                             ));
                         }
-                    } else {
-                        self.page_texture = None;
                     }
-                    self.rendered_page = Some(render);
+                } else {
+                    doc.page_texture = None;
                 }
-                Ok(DocResponse::Text(_)) => {}
-                Ok(DocResponse::Search(hits)) => {
-                    self.active_hit = (!hits.is_empty()).then_some(0);
-                    if let (Some(first), Some(info)) = (hits.first(), &self.doc_info) {
-                        let doc_id = info.doc_id.clone();
-                        let page = first.page;
-                        self.navigate_to_page(&doc_id, page, false);
-                    }
-                    self.search_hits = hits;
+                doc.rendered_page = Some(render);
+            }
+            Ok(DocResponse::Text(_)) => {}
+            Ok(DocResponse::Search(hits)) => {
+                let target_id = self
+                    .pending_searches
+                    .remove(&event.request_id)
+                    .or_else(|| self.active_doc_id.clone());
+                let Some(doc_id) = target_id else {
+                    return;
+                };
+                let first_page = hits.first().map(|hit| hit.page);
+                if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                    doc.active_hit = (!hits.is_empty()).then_some(0);
+                    doc.search_hits = hits;
                 }
-                Err(error) => {
+                if let Some(page) = first_page {
+                    self.navigate_to_page(&doc_id, page, false);
+                }
+            }
+            Err(error) => {
+                let pending = self.pending_loads.remove(&event.request_id);
+                self.pending_searches.remove(&event.request_id);
+                let quiet = pending.as_ref().is_some_and(|p| p.quiet_on_error);
+                if !quiet {
                     self.doc_status = format!("Document error: {error}");
                 }
             }
+        }
+    }
+
+    fn poll_doc_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.doc_events.try_recv() {
+            self.handle_doc_event(event, Some(ctx));
         }
     }
 
@@ -362,6 +768,94 @@ impl PresenterApp {
         }
     }
 
+    fn sync_agent_docs_from_reply(&mut self, reply_text: &str, sync_kind: Option<SyncKind>) -> bool {
+        if let Some(entries) = parse_agent_docs_list(reply_text) {
+            let mut matched_ids = HashSet::new();
+            let mut agent_active_id = None;
+            let has_pending_gui_switch =
+                !self.pending_sync_opens.is_empty() || self.pending_sync_activate.is_some();
+
+            for entry in &entries {
+                if let Some(doc_id) = self.find_doc_for_agent_entry(entry) {
+                    matched_ids.insert(doc_id.clone());
+                    if let Some(range) = entry.page_range {
+                        if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                            doc.loaded_page_range = Some(range);
+                        }
+                    }
+                    if entry.active {
+                        agent_active_id = Some(doc_id);
+                    }
+                } else if let Some(path) = &entry.path {
+                    let canon = canonical_or_raw(path);
+                    if entry.active && sync_kind == Some(SyncKind::UserDocCommand) {
+                        self.locally_closed_paths.remove(&canon);
+                    }
+                    if path.is_file()
+                        && !self.locally_closed_paths.contains(&canon)
+                        && !self.is_path_loading(&canon)
+                    {
+                        let should_activate = entry.active && !has_pending_gui_switch;
+                        self.load_document_with_options(PendingLoad {
+                            path: path.clone(),
+                            sync_to_agent: false,
+                            activate: should_activate,
+                            initial_page: entry.page_range.map_or(1, |(start, _)| start),
+                            initial_highlight: None,
+                            initial_loaded_range: entry.page_range,
+                            quiet_on_error: true,
+                        });
+                    }
+                }
+            }
+
+            if sync_kind == Some(SyncKind::UserClose) {
+                let to_close: Vec<DocId> = self
+                    .open_docs
+                    .iter()
+                    .filter(|doc| !matched_ids.contains(&doc.info.doc_id))
+                    .map(|doc| doc.info.doc_id.clone())
+                    .collect();
+                for doc_id in to_close {
+                    self.close_document(&doc_id, false);
+                }
+            }
+
+            if !has_pending_gui_switch {
+                if let Some(target_id) = agent_active_id {
+                    if self.active_doc_id.as_ref() != Some(&target_id) {
+                        self.activate_document(&target_id, false);
+                    }
+                }
+            }
+            return true;
+        }
+
+        if let Some(range) = parse_active_docs_range(reply_text) {
+            if let Some(doc) = self.active_doc_mut() {
+                doc.loaded_page_range = Some(range);
+            }
+            return true;
+        }
+
+        if sync_kind == Some(SyncKind::UserClose) {
+            let lower = reply_text.to_ascii_lowercase();
+            if lower.contains("no open documents") || lower.contains("no documents open") {
+                let all_ids: Vec<DocId> = self
+                    .open_docs
+                    .iter()
+                    .map(|doc| doc.info.doc_id.clone())
+                    .collect();
+                for doc_id in all_ids {
+                    self.close_document(&doc_id, false);
+                }
+                return true;
+            }
+        }
+
+        false
+    }
+
     fn handle_acp_event(&mut self, event: AcpEvent) {
         match event {
             AcpEvent::Connected {
@@ -369,14 +863,12 @@ impl PresenterApp {
                 protocol_version,
                 ..
             } => {
-                self.acp_status = format!("Connected: {} {} ({protocol_version})", agent.name, agent.version);
+                self.acp_status = format!(
+                    "Connected: {} {} ({protocol_version})",
+                    agent.name, agent.version
+                );
             }
             AcpEvent::SessionCreated {
-                session_id,
-                modes,
-                config_options,
-            }
-            | AcpEvent::SessionLoaded {
                 session_id,
                 modes,
                 config_options,
@@ -385,27 +877,59 @@ impl PresenterApp {
                 self.modes = modes;
                 self.config_options = config_options;
             }
+            AcpEvent::SessionLoaded {
+                session_id,
+                modes,
+                config_options,
+            } => {
+                self.session_id = Some(session_id);
+                self.modes = modes;
+                self.config_options = config_options;
+                self.pending_sync_docs = true;
+            }
             AcpEvent::PromptStarted { .. } => {
                 self.turn_active = true;
+                if self.turn_chat_start > self.chat.len() {
+                    self.turn_chat_start = self.chat.len();
+                }
             }
             AcpEvent::PromptFinished { stop_reason, .. } => {
                 self.turn_active = false;
                 let sync_kind = self.active_sync_kind.take();
-                let parsed_range = self
-                    .chat
+                let turn_start = self.turn_chat_start.min(self.chat.len());
+                let turn_replies: Vec<String> = self.chat[turn_start..]
                     .iter()
-                    .rev()
-                    .find_map(|item| match item {
-                        ChatItem::Agent(text) => parse_active_docs_range(text),
+                    .filter_map(|item| match item {
+                        ChatItem::Agent(text) => Some(text.clone()),
                         _ => None,
-                    });
-                if let Some(range) = parsed_range {
-                    self.loaded_page_range = Some(range);
-                } else if matches!(
-                    sync_kind,
-                    Some(SyncKind::Open | SyncKind::Page | SyncKind::More)
-                ) {
-                    self.loaded_page_range = None;
+                    })
+                    .collect();
+                let mut synced = false;
+                for reply in turn_replies.iter().rev() {
+                    if self.sync_agent_docs_from_reply(reply, sync_kind) {
+                        synced = true;
+                        break;
+                    }
+                }
+                if !synced
+                    && matches!(
+                        sync_kind,
+                        Some(
+                            SyncKind::Open
+                                | SyncKind::Page
+                                | SyncKind::More
+                                | SyncKind::UserDocCommand
+                        )
+                    )
+                {
+                    if matches!(
+                        sync_kind,
+                        Some(SyncKind::Open | SyncKind::Page | SyncKind::More)
+                    ) {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.loaded_page_range = None;
+                        }
+                    }
                     self.pending_sync_docs = true;
                 }
                 if stop_reason != "endturn" && stop_reason != "end_turn" {
@@ -510,21 +1034,42 @@ impl PresenterApp {
                 });
             }
             UiUpdate::DocSeek {
-                path, page, rect, ..
+                doc_id,
+                path,
+                page,
+                rect,
             } => {
-                if let Some(target_path) = path {
-                    let same_doc = self
-                        .doc_info
-                        .as_ref()
-                        .is_some_and(|info| info.path == target_path);
-                    if !same_doc {
-                        self.suppress_next_open_sync = true;
-                        self.load_document(target_path);
+                let target_by_id = doc_id
+                    .as_deref()
+                    .map(DocId::new)
+                    .filter(|id| self.doc_by_id(id).is_some());
+                let target_by_path = path
+                    .as_deref()
+                    .and_then(|p| self.find_doc_by_path(p));
+
+                if let Some(existing_id) = target_by_id.or(target_by_path) {
+                    self.activate_document(&existing_id, false);
+                    self.seek_and_render(&existing_id, page);
+                    if let Some(doc) = self.doc_by_id_mut(&existing_id) {
+                        doc.highlight_rect = rect;
                     }
-                }
-                if let Some(doc_id) = self.doc_info.as_ref().map(|info| info.doc_id.clone()) {
-                    self.seek_and_render(&doc_id, page);
-                    self.highlight_rect = rect;
+                } else if let Some(target_path) = path {
+                    let canon = canonical_or_raw(&target_path);
+                    self.locally_closed_paths.remove(&canon);
+                    self.load_document_with_options(PendingLoad {
+                        path: target_path,
+                        sync_to_agent: false,
+                        activate: true,
+                        initial_page: page,
+                        initial_highlight: rect,
+                        initial_loaded_range: None,
+                        quiet_on_error: false,
+                    });
+                } else if let Some(active_id) = self.active_doc_id.clone() {
+                    self.seek_and_render(&active_id, page);
+                    if let Some(doc) = self.doc_by_id_mut(&active_id) {
+                        doc.highlight_rect = rect;
+                    }
                 }
             }
             UiUpdate::Notice {
@@ -548,6 +1093,14 @@ impl PresenterApp {
             return;
         }
         self.prompt_input.clear();
+        if text == "/close" || text.starts_with("/close ") {
+            self.active_sync_kind = Some(SyncKind::UserClose);
+        } else if text == "/switch"
+            || text.starts_with("/switch ")
+            || text.starts_with("/open ")
+        {
+            self.active_sync_kind = Some(SyncKind::UserDocCommand);
+        }
         self.send_prompt_text(text);
     }
 
@@ -560,17 +1113,70 @@ impl PresenterApp {
         let Some(client) = &self.acp else {
             return;
         };
+        let active = self.active_doc();
         let context = PromptContext {
-            doc_id: self.doc_info.as_ref().map(|d| d.doc_id.0.clone()),
-            doc_path: self.doc_info.as_ref().map(|d| d.path.clone()),
-            page: self.doc_info.as_ref().map(|_| self.current_page),
-            page_count: self.doc_info.as_ref().map(|d| d.page_count),
+            doc_id: active.map(|d| d.info.doc_id.0.clone()),
+            doc_path: active.map(|d| d.info.path.clone()),
+            page: active.map(|d| d.current_page),
+            page_count: active.map(|d| d.info.page_count),
             selection: (!self.selection_snippet.trim().is_empty())
                 .then(|| self.selection_snippet.clone()),
         };
         self.chat.push(ChatItem::User(display_text));
+        self.turn_chat_start = self.chat.len();
         self.turn_active = true;
         client.send(AcpCommand::Prompt { text, context });
+    }
+
+    fn tab_label(&self, doc: &OpenDocument) -> String {
+        let base = if doc.info.title.trim().is_empty() {
+            doc.info
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(doc.info.doc_id.as_str())
+                .to_string()
+        } else {
+            doc.info.title.clone()
+        };
+        let duplicate_title = self
+            .open_docs
+            .iter()
+            .filter(|other| other.info.title == doc.info.title)
+            .count()
+            > 1;
+        let label = if duplicate_title {
+            let file_name = doc
+                .info
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&base);
+            let duplicate_file_name = self
+                .open_docs
+                .iter()
+                .filter(|other| other.info.path.file_name() == doc.info.path.file_name())
+                .count()
+                > 1;
+            if duplicate_file_name {
+                if let Some(parent) = doc
+                    .info
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    format!("{parent}/{file_name}")
+                } else {
+                    file_name.to_string()
+                }
+            } else {
+                file_name.to_string()
+            }
+        } else {
+            base
+        };
+        truncate_label(&label, 32)
     }
 }
 
@@ -602,9 +1208,14 @@ impl PresenterApp {
     fn render_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let docs_btn_label = if self.open_docs.is_empty() {
+                    "◧ Docs".to_string()
+                } else {
+                    format!("◧ Docs ({})", self.open_docs.len())
+                };
                 if ui
-                    .selectable_label(self.show_left_sidebar, "◧ Outline")
-                    .on_hover_text("Show or hide the document sidebar")
+                    .selectable_label(self.show_left_sidebar, docs_btn_label)
+                    .on_hover_text("Show or hide the documents and outline sidebar")
                     .clicked()
                 {
                     self.show_left_sidebar = !self.show_left_sidebar;
@@ -612,64 +1223,80 @@ impl PresenterApp {
                 ui.separator();
 
                 if ui.button("Open Doc...").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Documents", &["pdf", "md", "markdown", "txt", "rst", "json", "toml", "yaml"])
-                        .pick_file()
-                    {
-                        self.load_document(path);
-                    }
+                    self.open_file_dialog();
                 }
 
-                if let Some(info) = self.doc_info.clone() {
+                let active_snapshot = self.active_doc().map(|doc| {
+                    (
+                        doc.info.doc_id.clone(),
+                        doc.info.page_count,
+                        doc.current_page,
+                        doc.dpi,
+                        doc.search_hits.len(),
+                    )
+                });
+                if let Some((doc_id, page_count, current_page, dpi, hit_count)) = active_snapshot {
                     ui.separator();
-                    if ui.button("◀").clicked() && self.current_page > 1 {
-                        self.navigate_to_page(&info.doc_id, self.current_page - 1, true);
+                    if ui.button("◀").clicked() && current_page > 1 {
+                        self.navigate_to_page(&doc_id, current_page - 1, true);
                     }
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.page_input)
-                            .desired_width(40.0),
+                        egui::TextEdit::singleline(&mut self.page_input).desired_width(40.0),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if let Ok(page) = self.page_input.trim().parse::<u32>() {
-                            let clamped = page.clamp(1, info.page_count);
-                            self.navigate_to_page(&info.doc_id, clamped, false);
+                            let clamped = page.clamp(1, page_count);
+                            self.navigate_to_page(&doc_id, clamped, false);
                         }
                     }
-                    ui.label(format!("/ {}", info.page_count));
-                    if ui.button("▶").clicked() && self.current_page < info.page_count {
-                        self.navigate_to_page(&info.doc_id, self.current_page + 1, true);
+                    ui.label(format!("/ {page_count}"));
+                    if ui.button("▶").clicked() && current_page < page_count {
+                        self.navigate_to_page(&doc_id, current_page + 1, true);
                     }
 
                     ui.separator();
-                    if ui.button("−").clicked() && self.dpi > 60 {
-                        self.dpi = (self.dpi - 20).max(60);
-                        self.seek_and_render(&info.doc_id, self.current_page);
+                    if ui.button("−").clicked() && dpi > 60 {
+                        let new_dpi = (dpi - 20).max(60);
+                        self.default_dpi = new_dpi;
+                        if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                            doc.dpi = new_dpi;
+                        }
+                        self.seek_and_render(&doc_id, current_page);
                     }
-                    ui.label(format!("{} dpi", self.dpi));
-                    if ui.button("+").clicked() && self.dpi < 240 {
-                        self.dpi = (self.dpi + 20).min(240);
-                        self.seek_and_render(&info.doc_id, self.current_page);
+                    ui.label(format!("{dpi} dpi"));
+                    if ui.button("+").clicked() && dpi < 240 {
+                        let new_dpi = (dpi + 20).min(240);
+                        self.default_dpi = new_dpi;
+                        if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                            doc.dpi = new_dpi;
+                        }
+                        self.seek_and_render(&doc_id, current_page);
                     }
 
                     ui.separator();
+                    let mut search_query = self
+                        .doc_by_id(&doc_id)
+                        .map(|doc| doc.search_query.clone())
+                        .unwrap_or_default();
                     let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
+                        egui::TextEdit::singleline(&mut search_query)
                             .hint_text("Search document...")
                             .desired_width(140.0),
                     );
+                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                        doc.search_query = search_query.clone();
+                    }
                     let trigger_search = ui.button("Find").clicked()
                         || (search_resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if trigger_search {
-                        self.doc_service.search(
-                            next_request_id(),
-                            info.doc_id.clone(),
-                            self.search_query.clone(),
-                            false,
-                        );
+                        let request_id = next_request_id();
+                        self.pending_searches.insert(request_id, doc_id.clone());
+                        self.doc_service
+                            .search(request_id, doc_id.clone(), search_query, false);
                     }
-                    if !self.search_hits.is_empty() {
-                        ui.label(format!("{} hits", self.search_hits.len()));
+                    if hit_count > 0 {
+                        ui.label(format!("{hit_count} hits"));
                     }
                 }
 
@@ -811,12 +1438,16 @@ impl PresenterApp {
     }
 
     fn render_left_sidebar(&mut self, ctx: &egui::Context) {
+        let mut switch_to: Option<DocId> = None;
+        let mut close_id: Option<DocId> = None;
+        let mut sync_from_agent = false;
+
         egui::SidePanel::left("left_sidebar")
             .default_width(250.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("Document");
+                        ui.heading("Documents");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("«")
@@ -825,35 +1456,110 @@ impl PresenterApp {
                             {
                                 self.show_left_sidebar = false;
                             }
+                            if self.has_command("docs")
+                                && self.session_id.is_some()
+                                && ui
+                                    .add_enabled(!self.turn_active, egui::Button::new("↻").small())
+                                    .on_hover_text("Sync open documents from ACP agent (/docs)")
+                                    .clicked()
+                            {
+                                sync_from_agent = true;
+                            }
                         });
                     });
                     ui.label(RichText::new(&self.doc_status).small());
-                    if let Some(info) = self.doc_info.clone() {
-                        if !info.outline.is_empty() {
+
+                    if !self.open_docs.is_empty() {
+                        ui.separator();
+                        ui.strong(format!("Open Documents ({})", self.open_docs.len()));
+                        let doc_entries: Vec<(DocId, String, String, u32, u32, bool)> = self
+                            .open_docs
+                            .iter()
+                            .map(|doc| {
+                                (
+                                    doc.info.doc_id.clone(),
+                                    self.tab_label(doc),
+                                    doc.hover_summary(),
+                                    doc.current_page,
+                                    doc.info.page_count,
+                                    self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
+                                )
+                            })
+                            .collect();
+                        for (doc_id, label, hover, page, total, is_active) in doc_entries {
+                            ui.horizontal(|ui| {
+                                let row_label = format!("{label} (p.{page}/{total})");
+                                let mut text = RichText::new(row_label);
+                                if is_active {
+                                    text = text.strong();
+                                }
+                                let resp = ui
+                                    .selectable_label(is_active, text)
+                                    .on_hover_text(hover);
+                                if resp.clicked() {
+                                    switch_to = Some(doc_id.clone());
+                                }
+                                if resp.middle_clicked() {
+                                    close_id = Some(doc_id.clone());
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text("Close document")
+                                            .clicked()
+                                        {
+                                            close_id = Some(doc_id.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+
+                    if let Some((doc_id, current_page, outline)) = self
+                        .active_doc()
+                        .map(|doc| (doc.info.doc_id.clone(), doc.current_page, doc.info.outline.clone()))
+                    {
+                        if !outline.is_empty() {
                             ui.separator();
                             ui.strong("Outline");
-                            for item in &info.outline {
+                            for item in &outline {
                                 let indent = "  ".repeat(item.level.saturating_sub(1) as usize);
                                 let label = format!("{indent}{} (p.{})", item.title, item.page);
-                                if ui.selectable_label(self.current_page == item.page, label).clicked() {
-                                    self.navigate_to_page(&info.doc_id, item.page, false);
+                                if ui
+                                    .selectable_label(current_page == item.page, label)
+                                    .clicked()
+                                {
+                                    self.navigate_to_page(&doc_id, item.page, false);
                                 }
                             }
                         }
                     }
 
-                    if !self.search_hits.is_empty() {
-                        ui.separator();
-                        ui.strong("Search Hits");
-                        let hits = self.search_hits.clone();
-                        for (idx, hit) in hits.iter().enumerate() {
-                            let selected = self.active_hit == Some(idx);
-                            if ui
-                                .selectable_label(selected, format!("p.{}: {}", hit.page, hit.snippet))
-                                .clicked()
-                            {
-                                self.active_hit = Some(idx);
-                                if let Some(doc_id) = self.doc_info.as_ref().map(|d| d.doc_id.clone()) {
+                    if let Some((doc_id, active_hit, hits)) = self.active_doc().map(|doc| {
+                        (
+                            doc.info.doc_id.clone(),
+                            doc.active_hit,
+                            doc.search_hits.clone(),
+                        )
+                    }) {
+                        if !hits.is_empty() {
+                            ui.separator();
+                            ui.strong("Search Hits");
+                            for (idx, hit) in hits.iter().enumerate() {
+                                let selected = active_hit == Some(idx);
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        format!("p.{}: {}", hit.page, hit.snippet),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                                        doc.active_hit = Some(idx);
+                                    }
                                     self.navigate_to_page(&doc_id, hit.page, false);
                                 }
                             }
@@ -889,34 +1595,143 @@ impl PresenterApp {
                     }
                 });
             });
+
+        if sync_from_agent {
+            self.locally_closed_paths.clear();
+            self.pending_sync_docs = true;
+        }
+        if let Some(doc_id) = close_id {
+            self.close_document(&doc_id, true);
+        } else if let Some(doc_id) = switch_to {
+            self.activate_document(&doc_id, true);
+        }
     }
 
     fn render_center_document(&mut self, ctx: &egui::Context) {
+        let mut switch_to: Option<DocId> = None;
+        let mut close_id: Option<DocId> = None;
+        let mut open_another = false;
+
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::both().show(ui, |ui| {
-                if let Some(texture) = &self.page_texture {
-                    let size = texture.size_vec2();
-                    let response = ui.image((texture.id(), size));
-                    if let Some(rect) = &self.highlight_rect {
-                        let r = response.rect;
-                        let highlight = egui::Rect::from_min_size(
-                            egui::pos2(r.min.x + rect.x * r.width(), r.min.y + rect.y * r.height()),
-                            egui::vec2(rect.width * r.width(), rect.height * r.height()),
+            if !self.open_docs.is_empty() {
+                let tabs: Vec<(DocId, String, String, u32, u32, bool)> = self
+                    .open_docs
+                    .iter()
+                    .map(|doc| {
+                        (
+                            doc.info.doc_id.clone(),
+                            self.tab_label(doc),
+                            doc.hover_summary(),
+                            doc.current_page,
+                            doc.info.page_count,
+                            self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
+                        )
+                    })
+                    .collect();
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("doc_tabs_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (doc_id, label, hover, page, total, is_active) in tabs {
+                                let fill = if is_active {
+                                    ui.visuals().selection.bg_fill
+                                } else {
+                                    ui.visuals().widgets.inactive.weak_bg_fill
+                                };
+                                let stroke = if is_active {
+                                    ui.visuals().selection.stroke
+                                } else {
+                                    ui.visuals().widgets.inactive.bg_stroke
+                                };
+                                egui::Frame::new()
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let title_text = if is_active {
+                                                RichText::new(format!("{label} ({page}/{total})"))
+                                                    .strong()
+                                                    .color(ui.visuals().strong_text_color())
+                                            } else {
+                                                RichText::new(label)
+                                            };
+                                            let tab_resp = ui
+                                                .add(egui::Button::new(title_text).frame(false))
+                                                .on_hover_text(hover);
+                                            if tab_resp.clicked() {
+                                                switch_to = Some(doc_id.clone());
+                                            }
+                                            if tab_resp.middle_clicked() {
+                                                close_id = Some(doc_id.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(RichText::new("×").small())
+                                                        .frame(false),
+                                                )
+                                                .on_hover_text("Close document")
+                                                .clicked()
+                                            {
+                                                close_id = Some(doc_id.clone());
+                                            }
+                                        });
+                                    });
+                            }
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Open another document...")
+                                .clicked()
+                            {
+                                open_another = true;
+                            }
+                        });
+                    });
+                ui.separator();
+            }
+
+            let scroll_id = self
+                .active_doc_id
+                .as_ref()
+                .map(|id| format!("doc_viewport_{id}"))
+                .unwrap_or_else(|| "doc_viewport_empty".to_string());
+            egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
+                if let Some(doc) = self.active_doc() {
+                    if let Some(texture) = &doc.page_texture {
+                        let size = texture.size_vec2();
+                        let response = ui.image((texture.id(), size));
+                        if let Some(rect) = &doc.highlight_rect {
+                            let r = response.rect;
+                            let highlight = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    r.min.x + rect.x * r.width(),
+                                    r.min.y + rect.y * r.height(),
+                                ),
+                                egui::vec2(rect.width * r.width(), rect.height * r.height()),
+                            );
+                            ui.painter().rect_stroke(
+                                highlight,
+                                2.0_f32,
+                                egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 180, 0)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    } else if let Some(render) = &doc.rendered_page {
+                        let mut text = render.text.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
                         );
-                        ui.painter().rect_stroke(
-                            highlight,
-                            2.0_f32,
-                            egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 180, 0)),
-                            egui::StrokeKind::Inside,
-                        );
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(format!("Rendering {}...", doc.info.title));
+                        });
                     }
-                } else if let Some(render) = &self.rendered_page {
-                    let mut text = render.text.clone();
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace),
-                    );
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label("Open a PDF, Markdown, or text file to begin.");
@@ -924,6 +1739,15 @@ impl PresenterApp {
                 }
             });
         });
+
+        if open_another {
+            self.open_file_dialog();
+        }
+        if let Some(doc_id) = close_id {
+            self.close_document(&doc_id, true);
+        } else if let Some(doc_id) = switch_to {
+            self.activate_document(&doc_id, true);
+        }
     }
 
     fn render_right_chat_pane(&mut self, ctx: &egui::Context) {
@@ -945,8 +1769,10 @@ impl PresenterApp {
                                 self.chat.clear();
                                 self.plan.clear();
                                 self.subagents.clear();
+                                self.turn_chat_start = 0;
                                 client.send(AcpCommand::NewSession);
                             }
+                            self.reset_agent_doc_sync();
                         }
                         if self.turn_active && ui.button("Cancel").clicked() {
                             if let Some(client) = &self.acp {
@@ -1344,10 +2170,23 @@ fn redact_key_command(text: &str) -> String {
     }
 }
 
-fn parse_active_docs_range(text: &str) -> Option<(u32, u32)> {
-    let active_line = text.lines().find(|line| line.contains("**(active)**"))?;
-    let idx = active_line.find("pages ")?;
-    let after = active_line[idx + "pages ".len()..].trim_start();
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn parse_pages_range(line: &str) -> Option<(u32, u32)> {
+    let idx = line.find("pages ")?;
+    let after = line[idx + "pages ".len()..].trim_start();
     let token = after.split(|c: char| c.is_whitespace() || c == ',').next()?;
     let range_part = token.split('/').next().unwrap_or(token);
     if let Some((start_s, end_s)) = range_part.split_once('-') {
@@ -1358,6 +2197,95 @@ fn parse_active_docs_range(text: &str) -> Option<(u32, u32)> {
         let page = range_part.trim().parse::<u32>().ok()?;
         Some((page, page))
     }
+}
+
+fn parse_active_docs_range(text: &str) -> Option<(u32, u32)> {
+    let active_line = text.lines().find(|line| line.contains("**(active)**"))?;
+    parse_pages_range(active_line)
+}
+
+fn extract_first_backtick(text: &str) -> Option<&str> {
+    let start = text.find('`')? + 1;
+    let rest = &text[start..];
+    let end = rest.find('`')?;
+    Some(&rest[..end])
+}
+
+fn parse_numbered_item_prefix(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let dot_idx = trimmed.find(". ")?;
+    let num_part = &trimmed[..dot_idx];
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index = num_part.parse::<usize>().ok()?;
+    Some((index, trimmed[dot_idx + 2..].trim_start()))
+}
+
+fn parse_local_doc_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return None;
+    }
+    let cleaned = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(cleaned))
+}
+
+fn parse_agent_docs_list(text: &str) -> Option<Vec<AgentDocEntry>> {
+    let section_start = text.find("### Open Documents")?;
+    let section = &text[section_start + "### Open Documents".len()..];
+    let lines: Vec<&str> = section.lines().collect();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !entries.is_empty() && trimmed.starts_with('#') {
+            break;
+        }
+        let Some((index, rest)) = parse_numbered_item_prefix(trimmed) else {
+            i += 1;
+            continue;
+        };
+        let active = rest.contains("**(active)**") || rest.contains("(active)");
+        let Some(name) = extract_first_backtick(rest) else {
+            i += 1;
+            continue;
+        };
+        let page_range = parse_pages_range(rest);
+        let mut path = None;
+        if let Some(next_line) = lines.get(i + 1) {
+            let next_trimmed = next_line.trim();
+            if !next_trimmed.is_empty()
+                && !next_trimmed.starts_with('#')
+                && parse_numbered_item_prefix(next_trimmed).is_none()
+            {
+                let candidate = extract_first_backtick(next_trimmed).unwrap_or(next_trimmed);
+                path = parse_local_doc_path(candidate);
+                if path.is_some() {
+                    i += 1;
+                }
+            }
+        }
+        entries.push(AgentDocEntry {
+            index,
+            name: name.to_string(),
+            path,
+            active,
+            page_range,
+        });
+        i += 1;
+    }
+    (!entries.is_empty()).then_some(entries)
 }
 
 fn format_open_command(path: &std::path::Path) -> String {
@@ -1909,15 +2837,46 @@ fn apply_sgr_params(params: &str, active_color: &mut Option<Color32>) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use eframe::egui::{self, Color32, FontFamily, FontId};
+    use sqwakvox_acp::{AcpEvent, RectView, UiUpdate};
 
     use super::{
-        BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, build_chat_layout_job_with_fonts,
-        default_agent_command_from_env, ensure_proportional_hack_fallback, format_open_command,
-        parse_active_docs_range, redact_key_command,
+        AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChatItem, PresenterApp, SyncKind,
+        build_chat_layout_job_with_fonts, default_agent_command_from_env,
+        ensure_proportional_hack_fallback, format_open_command, parse_active_docs_range,
+        parse_agent_docs_list, redact_key_command,
     };
+
+    fn temp_doc(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sqwakvox-gui-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn drain_doc_events_until(app: &mut PresenterApp, predicate: impl Fn(&PresenterApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !predicate(app) && Instant::now() < deadline {
+            if let Ok(event) = app.doc_events.recv_timeout(Duration::from_millis(50)) {
+                app.handle_doc_event(event, None);
+            }
+        }
+        while let Ok(event) = app.doc_events.try_recv() {
+            app.handle_doc_event(event, None);
+        }
+        assert!(predicate(app), "timed out waiting for document events");
+    }
 
     #[test]
     fn default_agent_command_prefers_env_override() {
@@ -2054,5 +3013,219 @@ Employee provisions (Non-Current) +12.00%   |████████
                 ("░░░░", BAR_TRACK),
             ]
         );
+    }
+
+    #[test]
+    fn parse_agent_docs_list_extracts_multiple_documents_and_ignores_urls() {
+        let sample = "\
+Activated already-loaded document `report-b.pdf`.### Open Documents
+
+1. `report-a.pdf` — domain: `financial`, 3 table(s), 4100 chars, pages 1-5/10
+   `/tmp/dir a/report-a.pdf`
+2. **(active)** `report-b.pdf` — domain: `financial`, 7 table(s), 9604 chars, pages 2-7/7
+   `/tmp/report-b.pdf`
+3. `docs-site` — domain: `swe`, 1200 chars, pages 1/3
+   `https://example.com/docs`";
+
+        let parsed = parse_agent_docs_list(sample).expect("parsed entries");
+        assert_eq!(
+            parsed,
+            vec![
+                AgentDocEntry {
+                    index: 1,
+                    name: "report-a.pdf".to_string(),
+                    path: Some(PathBuf::from("/tmp/dir a/report-a.pdf")),
+                    active: false,
+                    page_range: Some((1, 5)),
+                },
+                AgentDocEntry {
+                    index: 2,
+                    name: "report-b.pdf".to_string(),
+                    path: Some(PathBuf::from("/tmp/report-b.pdf")),
+                    active: true,
+                    page_range: Some((2, 7)),
+                },
+                AgentDocEntry {
+                    index: 3,
+                    name: "docs-site".to_string(),
+                    path: None,
+                    active: false,
+                    page_range: Some((1, 1)),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn loading_second_document_keeps_first_open_and_preserves_state() {
+        let path_a = temp_doc("multi-a.txt", "page1-a\u{c}page2-a\u{c}page3-a");
+        let path_b = temp_doc("multi-b.txt", "page1-b\u{c}page2-b");
+
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path_a.clone());
+        drain_doc_events_until(&mut app, |a| {
+            a.open_docs.len() == 1 && a.active_doc().and_then(|d| d.rendered_page.as_ref()).is_some()
+        });
+        let doc_a_id = app.active_doc_id.clone().unwrap();
+        app.navigate_to_page(&doc_a_id, 2, true);
+        drain_doc_events_until(&mut app, |a| {
+            a.doc_by_id(&doc_a_id)
+                .and_then(|d| d.rendered_page.as_ref())
+                .is_some_and(|p| p.page == 2)
+        });
+
+        // Loading a second document appends it rather than replacing doc A.
+        app.load_document(path_b.clone());
+        drain_doc_events_until(&mut app, |a| {
+            a.open_docs.len() == 2 && a.active_doc().and_then(|d| d.rendered_page.as_ref()).is_some()
+        });
+        let doc_b_id = app.active_doc_id.clone().unwrap();
+        assert_ne!(doc_a_id, doc_b_id);
+        assert_eq!(app.open_docs.len(), 2);
+        assert_eq!(app.pending_sync_opens.len(), 2);
+
+        // Reloading doc A focuses existing tab instead of duplicating.
+        app.load_document(path_a.clone());
+        assert_eq!(app.open_docs.len(), 2);
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_a_id));
+        assert_eq!(app.active_doc().unwrap().current_page, 2);
+        assert_eq!(app.page_input, "2");
+
+        // Closing doc A switches to doc B without losing doc B's rendered page.
+        app.close_document(&doc_a_id, true);
+        assert_eq!(app.open_docs.len(), 1);
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_b_id));
+        assert_eq!(app.active_doc().unwrap().current_page, 1);
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn agent_docs_reply_syncs_missing_docs_switches_active_and_handles_close() {
+        let path_a = temp_doc("sync-a.txt", "alpha1\u{c}alpha2");
+        let path_b = temp_doc("sync-b.txt", "beta1\u{c}beta2\u{c}beta3");
+
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path_a.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        app.pending_sync_opens.clear();
+        let doc_a_id = app.active_doc_id.clone().unwrap();
+
+        // Simulate agent reporting both doc A and doc B (with doc B active) after /open in chat.
+        let reply = format!(
+            "### Open Documents\n\n\
+             1. `sync-a.txt` — pages 1-2/2\n   `{}`\n\
+             2. **(active)** `sync-b.txt` — pages 2-3/3\n   `{}`",
+            path_a.display(),
+            path_b.display()
+        );
+        app.turn_chat_start = app.chat.len();
+        app.chat.push(ChatItem::Agent(reply));
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            session_id: "s1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        });
+
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 2);
+        let doc_b_id = app.find_doc_by_path(&path_b).expect("doc B auto-loaded");
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_b_id));
+        assert_eq!(app.doc_by_id(&doc_a_id).unwrap().loaded_page_range, Some((1, 2)));
+        assert_eq!(app.doc_by_id(&doc_b_id).unwrap().loaded_page_range, Some((2, 3)));
+        assert_eq!(app.doc_by_id(&doc_b_id).unwrap().current_page, 2);
+        // Auto-loaded from agent should NOT echo /open back.
+        assert!(app.pending_sync_opens.is_empty());
+
+        // Agent switches back to doc A (e.g. via /switch 1).
+        let switch_reply = format!(
+            "### Open Documents\n\n\
+             1. **(active)** `sync-a.txt` — pages 1-2/2\n   `{}`\n\
+             2. `sync-b.txt` — pages 2-3/3\n   `{}`",
+            path_a.display(),
+            path_b.display()
+        );
+        app.turn_chat_start = app.chat.len();
+        app.chat.push(ChatItem::Agent(switch_reply));
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            session_id: "s1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        });
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_a_id));
+
+        // Agent closes doc B via /close in chat.
+        let close_reply = format!(
+            "Closed `sync-b.txt`.\n\n### Open Documents\n\n\
+             1. **(active)** `sync-a.txt` — pages 1-2/2\n   `{}`",
+            path_a.display()
+        );
+        app.active_sync_kind = Some(SyncKind::UserClose);
+        app.turn_chat_start = app.chat.len();
+        app.chat.push(ChatItem::Agent(close_reply));
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            session_id: "s1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        });
+        assert_eq!(app.open_docs.len(), 1);
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_a_id));
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn doc_seek_switches_to_existing_or_loads_new_document_without_replacing_tabs() {
+        let path_a = temp_doc("seek-a.txt", "a1\u{c}a2");
+        let path_b = temp_doc("seek-b.txt", "b1\u{c}b2\u{c}b3");
+
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path_a.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let doc_a_id = app.active_doc_id.clone().unwrap();
+
+        let rect = RectView {
+            x: 0.1,
+            y: 0.2,
+            width: 0.5,
+            height: 0.1,
+        };
+        app.handle_ui_update(UiUpdate::DocSeek {
+            doc_id: None,
+            path: Some(path_b.clone()),
+            page: 3,
+            rect: Some(rect.clone()),
+        });
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 2);
+        let doc_b_id = app.find_doc_by_path(&path_b).unwrap();
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_b_id));
+        assert_eq!(app.doc_by_id(&doc_b_id).unwrap().current_page, 3);
+        assert_eq!(app.doc_by_id(&doc_b_id).unwrap().highlight_rect, Some(rect));
+
+        // Seek back to doc A by doc_id.
+        app.handle_ui_update(UiUpdate::DocSeek {
+            doc_id: Some(doc_a_id.0.clone()),
+            path: None,
+            page: 2,
+            rect: None,
+        });
+        assert_eq!(app.open_docs.len(), 2);
+        assert_eq!(app.active_doc_id.as_ref(), Some(&doc_a_id));
+        assert_eq!(app.doc_by_id(&doc_a_id).unwrap().current_page, 2);
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn tab_label_disambiguates_duplicate_titles() {
+        let path_a = temp_doc("dir1/notes.md", "# Overview\n\nFirst.");
+        let path_b = temp_doc("dir2/notes.md", "# Overview\n\nSecond.");
+
+        let mut app = PresenterApp::new_disconnected(vec![path_a.clone(), path_b.clone()]);
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 2);
+        let labels: Vec<String> = app.open_docs.iter().map(|d| app.tab_label(d)).collect();
+        assert_eq!(labels, vec!["dir1/notes.md", "dir2/notes.md"]);
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
     }
 }
