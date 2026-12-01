@@ -22,17 +22,39 @@ Markdown, and documentation sites with IBM Docling, then answers questions throu
 LangChain and Mozilla `any-llm`, with domain guardrails, PII redaction, and
 financial/SWE expert modes. SQWAKOXY is the desktop front end for that engine.
 
+## Screenshot
+
+![SQWAKOXY showing a Fair Work Commission financial statement next to ACP Chat rendering a colored diverging bar chart](screenshots/sqwakoxy-acp-agent-fin-chart-expand-color.png)
+
+*ACP Chat rendering a colored diverging bar chart for a financial document — green
+bars for gains, red for losses — next to the document canvas. The active document
+page, domain, model, and provider key are all visible in the top bar.*
+
 ## What it does
 
-- **Document canvas** — load, seek, and page through documents rendered by Sqwakvox.
+- **Document canvas** — load, seek, and page through documents rendered by Sqwakvox,
+  with outline navigation and page/zoom controls.
 - **Chat and prompting** — send `session/prompt` turns with the active document page
   and selection as context, and stream replies back into the chat pane.
 - **Tool-call and permission dialogs** — review the agent's tool calls and approve or
   deny permissions without leaving the window.
 - **Domain and model pickers** — switch between the registered Sqwakvox expert
   domains (`financial`, `swe`) and the available language models.
+- **Colored chart rendering** — inline `text` bar and sparkline charts are drawn with
+  colors, so gains and losses (or colored ANSI output) are readable at a glance.
+- **Session API keys** — set or clear provider keys from the in-app key dialog, or
+  with the agent's `/key` command.
 - **Live progress** — show ingestion, tool-call, and guardrail updates as they arrive.
 - **Cancellation** — stop an in-flight turn with `session/cancel`.
+
+## Requirements
+
+- Rust 1.88 or newer (edition 2024).
+- A Linux graphical desktop session; the GUI targets XFCE and native `eframe`/`egui`
+  windows.
+- A Sqwakvox checkout with the `sqwakvox-acp` agent (see
+  [README-SQWAKVOX.md](README-SQWAKVOX.md)), or the bundled mock agent for UI
+  development.
 
 ## Workspace layout
 
@@ -45,12 +67,18 @@ financial/SWE expert modes. SQWAKOXY is the desktop front end for that engine.
 
 ## Build and run
 
-This project targets Rust 1.88+ (edition 2024):
-
 ```bash
 cargo build
 cargo run -p sqwakvox-gui
 ```
+
+You can also open a document directly:
+
+```bash
+cargo run -p sqwakvox-gui -- /path/to/document.pdf
+```
+
+### Connect a real Sqwakvox agent
 
 Start the Sqwakvox ACP agent first, or let the GUI launch it:
 
@@ -60,8 +88,29 @@ uv run sqwakvox-acp --domain swe --model openai:gpt-5.5-high
 ```
 
 Point the GUI at the agent command (`uv run sqwakvox-acp` or a direct
-`.venv/bin/sqwakvox-acp` path) and provide the matching provider API key in the
-environment, for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`.
+`.venv/bin/sqwakvox-acp` path) using the command field in the top bar, or set the
+default before launch:
+
+```bash
+DEFAULT_SQWAKOX_ACP="uv run sqwakvox-acp" cargo run -p sqwakvox-gui
+```
+
+Provide the matching provider API key in the environment, for example
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`, or enter it in the
+in-app key dialog. You can also start the GUI against the bundled mock agent with
+`cargo run -p sqwakvox-mock-agent` if you only want to exercise the interface.
+
+## Configuration
+
+| Variable | Purpose |
+|---|---|
+| `DEFAULT_SQWAKOX_ACP` | Default ACP agent command. Overrides the built-in fallback and can still be changed in the top bar. |
+| `RUST_LOG` | `tracing` filter for GUI and ACP logs, for example `RUST_LOG=debug`. |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | Provider keys read by the agent (or set per session with `/key`). |
+
+Slash commands such as `/open`, `/page`, `/more`, `/docs`, `/switch`, `/model`,
+`/key`, and `/status` are advertised by the connected agent, so the command palette
+reflects whatever the active Sqwakvox build supports.
 
 ## Development
 
@@ -70,6 +119,23 @@ cargo fmt
 cargo clippy --workspace
 cargo test
 ```
+
+Use the mock agent for fast UI iteration when a full Sqwakvox checkout is not
+available. Logging can be raised without a rebuild:
+
+```bash
+RUST_LOG=debug cargo run -p sqwakvox-gui
+```
+
+## Troubleshooting
+
+- **No window appears** — run the GUI from a graphical session with a valid
+  `DISPLAY` or `WAYLAND_DISPLAY`; headless shells cannot open the native window.
+- **Agent fails to connect** — check the command in the top bar and
+  `DEFAULT_SQWAKOX_ACP`, then look at `RUST_LOG=debug` output for stdio/JSON-RPC
+  errors.
+- **Authentication errors** — confirm the provider key is set for the model you
+  selected, either in the environment or through the key dialog.
 
 ## License
 
