@@ -386,7 +386,12 @@ impl PromptContext {
                 lines.push(format!("Selected text:\n{trimmed}"));
             }
         }
-        (!lines.is_empty()).then(|| format!("[Presenter context]\n{}\n[/Presenter context]\n\n", lines.join("\n")))
+        (!lines.is_empty()).then(|| {
+            format!(
+                "[Presenter context]\n{}\n[/Presenter context]\n\n",
+                lines.join("\n")
+            )
+        })
     }
 
     /// Structured `_meta` payload for the prompt request.
@@ -397,10 +402,7 @@ impl PromptContext {
             document.insert("docId".into(), Value::String(doc_id.clone()));
         }
         if let Some(path) = &self.doc_path {
-            document.insert(
-                "path".into(),
-                Value::String(path.display().to_string()),
-            );
+            document.insert("path".into(), Value::String(path.display().to_string()));
         }
         if let Some(page) = self.page {
             document.insert("page".into(), Value::from(page));

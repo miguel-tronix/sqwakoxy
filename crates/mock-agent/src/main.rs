@@ -137,12 +137,15 @@ async fn main() {
         .on_receive_request(
             async move |request: LoadSessionRequest, responder, connection| {
                 let id_str = request.session_id.to_string();
-                load_state.sessions.lock().unwrap().entry(id_str).or_insert_with(|| {
-                    SessionData {
+                load_state
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .entry(id_str)
+                    .or_insert_with(|| SessionData {
                         mode: "ask".to_string(),
                         cancelled: Arc::new(AtomicBool::new(false)),
-                    }
-                });
+                    });
                 let response = LoadSessionResponse::new().modes(default_modes("ask"));
                 responder.respond(response)?;
                 let _ = send_update(
@@ -189,13 +192,11 @@ async fn main() {
         .on_receive_notification(
             async move |notification: ClientNotification, _connection| {
                 if let ClientNotification::CancelNotification(CancelNotification {
-                    session_id,
-                    ..
+                    session_id, ..
                 }) = notification
+                    && let Some(flag) = cancel_state.cancel_flag(&session_id.to_string())
                 {
-                    if let Some(flag) = cancel_state.cancel_flag(&session_id.to_string()) {
-                        flag.store(true, Ordering::SeqCst);
-                    }
+                    flag.store(true, Ordering::SeqCst);
                 }
                 Ok(())
             },
@@ -662,7 +663,9 @@ async fn run_elicitation_flow(
     prop.description = Some("Recorded in the exported notes".to_string());
 
     let mut schema = ElicitationSchema::new();
-    schema.properties.insert("reviewer".to_string(), prop.into());
+    schema
+        .properties
+        .insert("reviewer".to_string(), prop.into());
     schema.required = Some(vec!["reviewer".to_string()]);
 
     let req = CreateElicitationRequest::new(
@@ -717,10 +720,7 @@ async fn run_terminal_flow(
                 .block_task()
                 .await;
             let output = connection
-                .send_request(TerminalOutputRequest::new(
-                    session_id.clone(),
-                    tid.clone(),
-                ))
+                .send_request(TerminalOutputRequest::new(session_id.clone(), tid.clone()))
                 .block_task()
                 .await
                 .map(|resp| resp.output)
@@ -769,6 +769,10 @@ fn extract_prompt_text(blocks: &[ContentBlock]) -> String {
 
 fn parse_page_number(text: &str) -> Option<u32> {
     text.split_whitespace()
-        .find_map(|word| word.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+        .find_map(|word| {
+            word.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u32>()
+                .ok()
+        })
         .filter(|page| *page > 0)
 }

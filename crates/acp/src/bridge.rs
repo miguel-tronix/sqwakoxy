@@ -21,14 +21,13 @@ use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
     FileSystemCapabilities, Implementation, InitializeRequest, KillTerminalRequest,
-    KillTerminalResponse, LoadSessionRequest, NewSessionRequest,
-    PermissionOptionKind, PlanCapabilities, PromptRequest, ReadTextFileRequest,
-    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigOptionValue, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities,
-    TerminalExitStatus, TerminalId,
-    TerminalOutputRequest, TerminalOutputResponse, TextContent,
+    KillTerminalResponse, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
+    PlanCapabilities, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
+    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities, TerminalExitStatus,
+    TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
     WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest,
     WriteTextFileResponse,
 };
@@ -141,10 +140,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(
-        events: Sender<AcpEvent>,
-        config: &AgentConfig,
-    ) -> Self {
+    fn new(events: Sender<AcpEvent>, config: &AgentConfig) -> Self {
         let (roots, errors) = fs_guard::root_set(&config.cwd, &config.additional_directories);
         for error in errors {
             let _ = events.send(AcpEvent::Error(error));
@@ -335,10 +331,7 @@ async fn run_bridge(
         )
         .on_receive_request(
             async move |request: KillTerminalRequest, responder, _connection| {
-                match kill_terminal_shared
-                    .terminals
-                    .kill(&request.terminal_id.0)
-                {
+                match kill_terminal_shared.terminals.kill(&request.terminal_id.0) {
                     Ok(()) => responder.respond(KillTerminalResponse::new()),
                     Err(message) => {
                         responder.respond_with_error(Error::invalid_params().data(message))
@@ -386,11 +379,9 @@ async fn run_connection(
     mut commands: tokio_mpsc::UnboundedReceiver<AcpCommand>,
 ) -> Result<(), Error> {
     let capabilities = ClientCapabilities::new()
-        .fs(
-            FileSystemCapabilities::new()
-                .read_text_file(true)
-                .write_text_file(true),
-        )
+        .fs(FileSystemCapabilities::new()
+            .read_text_file(true)
+            .write_text_file(true))
         .terminal(true)
         .subagents(SubagentCapabilities::new())
         .plan(PlanCapabilities::new())
@@ -398,12 +389,12 @@ async fn run_connection(
 
     let initialize = InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(capabilities)
-        .client_info(Implementation::new("sqwakvox-gui", env!("CARGO_PKG_VERSION")));
+        .client_info(Implementation::new(
+            "sqwakvox-gui",
+            env!("CARGO_PKG_VERSION"),
+        ));
 
-    let init_response = connection
-        .send_request(initialize)
-        .block_task()
-        .await?;
+    let init_response = connection.send_request(initialize).block_task().await?;
 
     let agent_info = init_response
         .agent_info
@@ -421,10 +412,7 @@ async fn run_connection(
 
     let new_session = NewSessionRequest::new(shared.cwd.clone())
         .additional_directories(shared.additional.clone());
-    let response = connection
-        .send_request(new_session)
-        .block_task()
-        .await?;
+    let response = connection.send_request(new_session).block_task().await?;
     shared.set_session(response.session_id.clone());
     shared.emit(AcpEvent::SessionCreated {
         session_id: response.session_id.to_string(),
@@ -443,8 +431,9 @@ async fn run_connection(
                     shared.emit(AcpEvent::Error("no active session".to_string()));
                     continue;
                 };
-                let request = PromptRequest::new(session_id.clone(), prompt_blocks(&text, &context))
-                    .meta(context.meta());
+                let request =
+                    PromptRequest::new(session_id.clone(), prompt_blocks(&text, &context))
+                        .meta(context.meta());
                 shared.emit(AcpEvent::PromptStarted {
                     session_id: session_id.to_string(),
                 });
@@ -461,9 +450,8 @@ async fn run_connection(
                             });
                         }
                         Err(error) => {
-                            prompt_shared.emit(AcpEvent::Error(format!(
-                                "session/prompt failed: {error}"
-                            )));
+                            prompt_shared
+                                .emit(AcpEvent::Error(format!("session/prompt failed: {error}")));
                             prompt_shared.emit(AcpEvent::PromptFinished {
                                 session_id: session_text,
                                 stop_reason: "error".to_string(),
@@ -508,11 +496,9 @@ async fn run_connection(
                 }
             }
             AcpCommand::LoadSession { session_id } => {
-                let request = LoadSessionRequest::new(
-                    SessionId::new(session_id.clone()),
-                    shared.cwd.clone(),
-                )
-                .additional_directories(shared.additional.clone());
+                let request =
+                    LoadSessionRequest::new(SessionId::new(session_id.clone()), shared.cwd.clone())
+                        .additional_directories(shared.additional.clone());
                 match connection.send_request(request).block_task().await {
                     Ok(response) => {
                         shared.set_session(SessionId::new(session_id.clone()));
@@ -550,16 +536,14 @@ async fn run_connection(
                     continue;
                 };
                 let sdk_value = match value {
-                    ConfigOptionValue::Select(id) => SessionConfigOptionValue::ValueId {
-                        value: id.into(),
-                    },
+                    ConfigOptionValue::Select(id) => {
+                        SessionConfigOptionValue::ValueId { value: id.into() }
+                    }
                     ConfigOptionValue::Boolean(b) => SessionConfigOptionValue::Boolean { value: b },
                 };
                 match connection
                     .send_request(SetSessionConfigOptionRequest::new(
-                        session_id,
-                        config_id,
-                        sdk_value,
+                        session_id, config_id, sdk_value,
                     ))
                     .block_task()
                     .await
@@ -650,9 +634,9 @@ async fn handle_permission_request(
 
     let selected = receiver.await.unwrap_or(None);
     let outcome = match selected {
-        Some(option_id) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-            option_id,
-        )),
+        Some(option_id) => {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id))
+        }
         None => RequestPermissionOutcome::Cancelled,
     };
     responder.respond(RequestPermissionResponse::new(outcome))
@@ -825,10 +809,7 @@ fn handle_doc_seek(shared: &Shared, params: &str) {
         .or_else(|| value.get("doc_id"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let path = value
-        .get("path")
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
+    let path = value.get("path").and_then(Value::as_str).map(PathBuf::from);
     let page = value
         .get("page")
         .and_then(Value::as_u64)
@@ -909,7 +890,9 @@ fn prompt_blocks(text: &str, context: &PromptContext) -> Vec<ContentBlock> {
         }
         blocks.push(ContentBlock::Text(TextContent::new(text.to_string())));
     }
-    if context.scope == crate::event::ContextScope::AllOpenDocuments && !context.documents.is_empty() {
+    if context.scope == crate::event::ContextScope::AllOpenDocuments
+        && !context.documents.is_empty()
+    {
         for doc in &context.documents {
             let desc = if doc.active {
                 "Active document currently open in the presenter"
