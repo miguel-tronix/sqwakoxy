@@ -137,12 +137,15 @@ async fn main() {
         .on_receive_request(
             async move |request: LoadSessionRequest, responder, connection| {
                 let id_str = request.session_id.to_string();
-                load_state.sessions.lock().unwrap().entry(id_str).or_insert_with(|| {
-                    SessionData {
+                load_state
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .entry(id_str)
+                    .or_insert_with(|| SessionData {
                         mode: "ask".to_string(),
                         cancelled: Arc::new(AtomicBool::new(false)),
-                    }
-                });
+                    });
                 let response = LoadSessionResponse::new().modes(default_modes("ask"));
                 responder.respond(response)?;
                 let _ = send_update(
@@ -189,13 +192,11 @@ async fn main() {
         .on_receive_notification(
             async move |notification: ClientNotification, _connection| {
                 if let ClientNotification::CancelNotification(CancelNotification {
-                    session_id,
-                    ..
+                    session_id, ..
                 }) = notification
+                    && let Some(flag) = cancel_state.cancel_flag(&session_id.to_string())
                 {
-                    if let Some(flag) = cancel_state.cancel_flag(&session_id.to_string()) {
-                        flag.store(true, Ordering::SeqCst);
-                    }
+                    flag.store(true, Ordering::SeqCst);
                 }
                 Ok(())
             },
@@ -388,14 +389,31 @@ async fn handle_prompt(
     .await;
 
     let doc_summary = match doc_meta.as_ref() {
-        Some(meta) => format!(
-            "Active document `{}` (page {}).",
-            meta.get("path")
+        Some(meta) => {
+            let active_label = meta
+                .get("path")
                 .and_then(Value::as_str)
                 .or_else(|| meta.get("docId").and_then(Value::as_str))
-                .unwrap_or("unknown"),
-            meta.get("page").and_then(Value::as_u64).unwrap_or(1)
-        ),
+                .unwrap_or("unknown");
+            let active_page = meta.get("page").and_then(Value::as_u64).unwrap_or(1);
+            let is_all_open = meta.get("scope").and_then(Value::as_str) == Some("all_open");
+            if is_all_open {
+                let count = meta
+                    .get("documents")
+                    .and_then(Value::as_array)
+                    .map_or(1, Vec::len);
+                let expert = meta
+                    .get("expertArea")
+                    .and_then(Value::as_str)
+                    .map(|area| format!(" in **{area}**"))
+                    .unwrap_or_default();
+                format!(
+                    "Multi-document scope{expert}: **{count} open documents** (active: `{active_label}`, page {active_page})."
+                )
+            } else {
+                format!("Active document `{active_label}` (page {active_page}).")
+            }
+        }
         None => "No document is currently open in the presenter.".to_string(),
     };
 
@@ -645,7 +663,9 @@ async fn run_elicitation_flow(
     prop.description = Some("Recorded in the exported notes".to_string());
 
     let mut schema = ElicitationSchema::new();
-    schema.properties.insert("reviewer".to_string(), prop.into());
+    schema
+        .properties
+        .insert("reviewer".to_string(), prop.into());
     schema.required = Some(vec!["reviewer".to_string()]);
 
     let req = CreateElicitationRequest::new(
@@ -700,10 +720,7 @@ async fn run_terminal_flow(
                 .block_task()
                 .await;
             let output = connection
-                .send_request(TerminalOutputRequest::new(
-                    session_id.clone(),
-                    tid.clone(),
-                ))
+                .send_request(TerminalOutputRequest::new(session_id.clone(), tid.clone()))
                 .block_task()
                 .await
                 .map(|resp| resp.output)
@@ -752,6 +769,10 @@ fn extract_prompt_text(blocks: &[ContentBlock]) -> String {
 
 fn parse_page_number(text: &str) -> Option<u32> {
     text.split_whitespace()
-        .find_map(|word| word.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+        .find_map(|word| {
+            word.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u32>()
+                .ok()
+        })
         .filter(|page| *page > 0)
 }

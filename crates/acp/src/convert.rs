@@ -314,7 +314,9 @@ pub fn merge_subagent(update: &SubagentUpdate, previous: Option<&SubagentView>) 
 #[must_use]
 pub fn session_message_update(message: &SessionMessage, complete: bool) -> UiUpdate {
     let text = match &message.content {
-        MaybeUndefined::Value(blocks) => blocks.iter().map(content_text).collect::<Vec<_>>().join(""),
+        MaybeUndefined::Value(blocks) => {
+            blocks.iter().map(content_text).collect::<Vec<_>>().join("")
+        }
         MaybeUndefined::Null => String::new(),
         MaybeUndefined::Undefined => String::new(),
     };
@@ -326,7 +328,9 @@ pub fn session_message_update(message: &SessionMessage, complete: bool) -> UiUpd
     }
 }
 
-fn maybe_session_id(value: &MaybeUndefined<agent_client_protocol::v1::schema::SessionId>) -> Option<String> {
+fn maybe_session_id(
+    value: &MaybeUndefined<agent_client_protocol::v1::schema::SessionId>,
+) -> Option<String> {
     match value {
         MaybeUndefined::Value(id) => Some(id.to_string()),
         MaybeUndefined::Null | MaybeUndefined::Undefined => None,
@@ -344,11 +348,7 @@ pub fn elicitation_view(request: &CreateElicitationRequest) -> ElicitationReques
 
     match &request.mode {
         ElicitationMode::Form(form) => {
-            let required = form
-                .requested_schema
-                .required
-                .clone()
-                .unwrap_or_default();
+            let required = form.requested_schema.required.clone().unwrap_or_default();
             let fields = form
                 .requested_schema
                 .properties
@@ -402,9 +402,9 @@ fn property_info(
                 (Some(values), _) if !values.is_empty() => {
                     ElicitationFieldKind::Enum(values.clone())
                 }
-                (_, Some(options)) if !options.is_empty() => {
-                    ElicitationFieldKind::Enum(options.iter().map(|option| option.value.clone()).collect())
-                }
+                (_, Some(options)) if !options.is_empty() => ElicitationFieldKind::Enum(
+                    options.iter().map(|option| option.value.clone()).collect(),
+                ),
                 _ => ElicitationFieldKind::String,
             };
             (
