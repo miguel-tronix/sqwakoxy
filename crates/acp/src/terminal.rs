@@ -136,28 +136,30 @@ impl TerminalManager {
             let handle = Arc::clone(&handle);
             thread::Builder::new()
                 .name(format!("{id}-waiter"))
-                .spawn(move || loop {
-                    let result = {
-                        let mut child = handle.child.lock().unwrap();
-                        child.try_wait()
-                    };
-                    match result {
-                        Ok(Some(status)) => {
-                            let mut exit = handle.exit.lock().unwrap();
-                            *exit = Some(exit_from_status(status));
-                            break;
+                .spawn(move || {
+                    loop {
+                        let result = {
+                            let mut child = handle.child.lock().unwrap();
+                            child.try_wait()
+                        };
+                        match result {
+                            Ok(Some(status)) => {
+                                let mut exit = handle.exit.lock().unwrap();
+                                *exit = Some(exit_from_status(status));
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                let mut exit = handle.exit.lock().unwrap();
+                                *exit = Some(TerminalExit {
+                                    exit_code: None,
+                                    signal: Some("wait failed".to_string()),
+                                });
+                                break;
+                            }
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            let mut exit = handle.exit.lock().unwrap();
-                            *exit = Some(TerminalExit {
-                                exit_code: None,
-                                signal: Some("wait failed".to_string()),
-                            });
-                            break;
-                        }
+                        thread::sleep(Duration::from_millis(60));
                     }
-                    thread::sleep(Duration::from_millis(60));
                 })
                 .map_err(|error| format!("failed to start terminal waiter: {error}"))?;
         }

@@ -20,7 +20,9 @@ pub fn root_set(cwd: &Path, additional: &[PathBuf]) -> (Vec<PathBuf>, Vec<String
                     roots.push(canonical);
                 }
             }
-            Ok(canonical) => errors.push(format!("root is not a directory: {}", canonical.display())),
+            Ok(canonical) => {
+                errors.push(format!("root is not a directory: {}", canonical.display()))
+            }
             Err(error) => errors.push(format!("cannot resolve root {}: {error}", root.display())),
         }
     }
@@ -83,12 +85,13 @@ pub fn read_text_file(
     line: Option<u32>,
     limit: Option<u32>,
 ) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if bytes.iter().take(8_192).any(|byte| *byte == 0) {
         return Err(format!("{} is not a text file", path.display()));
     }
-    let content = String::from_utf8(bytes)
-        .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+    let content =
+        String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
 
     if line.is_none() && limit.is_none() {
         return Ok(content);
@@ -128,10 +131,8 @@ mod tests {
 
     #[test]
     fn slices_lines() {
-        let path = std::env::temp_dir().join(format!(
-            "sqwakvox-fs-test-{}.txt",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("sqwakvox-fs-test-{}.txt", std::process::id()));
         fs::write(&path, "one\ntwo\nthree\nfour").unwrap();
         let content = read_text_file(&path, Some(2), Some(2)).unwrap();
         assert_eq!(content, "two\nthree");

@@ -367,10 +367,10 @@ impl DocumentEngine {
 
         // Text pages are cheap; raster pages are bounded by a small cache.
         if doc.kind == DocKind::Pdf {
-            if doc.page_cache.len() >= PAGE_CACHE_LIMIT {
-                if let Some(key) = doc.page_cache.keys().next().copied() {
-                    doc.page_cache.remove(&key);
-                }
+            if doc.page_cache.len() >= PAGE_CACHE_LIMIT
+                && let Some(key) = doc.page_cache.keys().next().copied()
+            {
+                doc.page_cache.remove(&key);
             }
             doc.page_cache.insert((page, dpi), render.clone());
         } else {
@@ -738,11 +738,9 @@ fn read_text(path: &Path) -> DocResult<String> {
 fn text_title(body: &str) -> Option<String> {
     body.lines().find_map(|line| {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("# ") {
-            Some(rest.trim().to_string())
-        } else {
-            None
-        }
+        trimmed
+            .strip_prefix("# ")
+            .map(|rest| rest.trim().to_string())
     })
 }
 
@@ -816,10 +814,10 @@ fn pdf_page_count(path: &Path) -> DocResult<u32> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("Pages:") {
-            if let Ok(count) = rest.trim().parse::<u32>() {
-                return Ok(count.max(1));
-            }
+        if let Some(rest) = line.strip_prefix("Pages:")
+            && let Ok(count) = rest.trim().parse::<u32>()
+        {
+            return Ok(count.max(1));
         }
     }
     Err(DocError::Tool {
@@ -905,11 +903,9 @@ fn pdf_render(path: &Path, page: u32, dpi: u32) -> DocResult<Vec<u8>> {
                 }
             })
         }
-        Err(error) => pdf_render_with_poppler(path, page, dpi).map_err(|fallback| {
-            DocError::Tool {
-                tool: "pdftocairo",
-                message: format!("{error}; fallback: {fallback}"),
-            }
+        Err(error) => pdf_render_with_poppler(path, page, dpi).map_err(|fallback| DocError::Tool {
+            tool: "pdftocairo",
+            message: format!("{error}; fallback: {fallback}"),
         }),
     }
 }
@@ -986,10 +982,8 @@ mod tests {
     use std::io::Write;
 
     fn temp_text(name: &str, body: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "sqwakvox-doc-test-{}-{name}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("sqwakvox-doc-test-{}-{name}", std::process::id()));
         let mut file = fs::File::create(&path).unwrap();
         file.write_all(body.as_bytes()).unwrap();
         path
@@ -1059,7 +1053,9 @@ mod tests {
         let (service, events) = DocService::spawn();
         let request_id = next_request_id();
         service.load(request_id, &path);
-        let event = events.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let event = events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert_eq!(event.request_id, request_id);
         let DocResponse::Loaded(info) = event.result.unwrap() else {
             panic!("expected loaded response");
@@ -1090,7 +1086,13 @@ mod tests {
         };
         assert_ne!(info_a.doc_id, info_b.doc_id);
 
-        service.view_page(next_request_id(), info_a.doc_id.clone(), 2, 96, PageFormat::Rgba);
+        service.view_page(
+            next_request_id(),
+            info_a.doc_id.clone(),
+            2,
+            96,
+            PageFormat::Rgba,
+        );
         let DocResponse::Page(page_a) = events.recv_timeout(timeout).unwrap().result.unwrap()
         else {
             panic!("expected page response for doc A");
@@ -1099,15 +1101,20 @@ mod tests {
         assert_eq!(page_a.text, "beta");
 
         service.close(next_request_id(), info_a.doc_id.clone());
-        let DocResponse::Closed(closed_id) =
-            events.recv_timeout(timeout).unwrap().result.unwrap()
+        let DocResponse::Closed(closed_id) = events.recv_timeout(timeout).unwrap().result.unwrap()
         else {
             panic!("expected closed response");
         };
         assert_eq!(closed_id, info_a.doc_id);
 
         // Doc B remains open and readable after closing Doc A.
-        service.view_page(next_request_id(), info_b.doc_id.clone(), 1, 96, PageFormat::Rgba);
+        service.view_page(
+            next_request_id(),
+            info_b.doc_id.clone(),
+            1,
+            96,
+            PageFormat::Rgba,
+        );
         let DocResponse::Page(page_b) = events.recv_timeout(timeout).unwrap().result.unwrap()
         else {
             panic!("expected page response for doc B");

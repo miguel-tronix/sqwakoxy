@@ -8,9 +8,9 @@ use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOp
 use serde_json::Value;
 use sqwakvox_acp::{
     AcpClient, AcpCommand, AcpEvent, AgentConfig, CommandView, ConfigOptionKindView,
-    ConfigOptionValue, ConfigOptionView, ElicitationDecision, ElicitationFieldKind,
-    ElicitationRequestView, ModesView, PermissionRequestView, PlanEntryView, PromptContext,
-    RectView, SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
+    ConfigOptionValue, ConfigOptionView, ContextScope, DocumentContextRef, ElicitationDecision,
+    ElicitationFieldKind, ElicitationRequestView, ModesView, PermissionRequestView, PlanEntryView,
+    PromptContext, RectView, SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
 };
 use sqwakvox_doc::{
     DocEvent, DocId, DocInfo, DocResponse, DocService, PageFormat, PageRender, SearchHit,
@@ -33,6 +33,60 @@ enum SyncKind {
     UserClose,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeMode {
+    Dark,
+    Light,
+    Paper,
+    HighContrast,
+}
+
+impl ThemeMode {
+    const ALL: [Self; 4] = [Self::Dark, Self::Light, Self::Paper, Self::HighContrast];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Paper => "Paper",
+            Self::HighContrast => "High Contrast",
+        }
+    }
+
+    fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::HighContrast)
+    }
+
+    fn visuals(self) -> egui::Visuals {
+        let mut v = match self {
+            Self::Dark => egui::Visuals::dark(),
+            Self::Light => egui::Visuals::light(),
+            Self::Paper => {
+                let mut v = egui::Visuals::light();
+                v.panel_fill = Color32::from_rgb(246, 241, 230);
+                v.window_fill = Color32::from_rgb(250, 246, 237);
+                v.extreme_bg_color = Color32::from_rgb(255, 252, 245);
+                v.faint_bg_color = Color32::from_rgb(237, 230, 214);
+                v.override_text_color = Some(Color32::from_rgb(42, 37, 30));
+                v
+            }
+            Self::HighContrast => {
+                let mut v = egui::Visuals::dark();
+                v.panel_fill = Color32::from_rgb(12, 12, 14);
+                v.window_fill = Color32::from_rgb(14, 14, 18);
+                v.extreme_bg_color = Color32::BLACK;
+                v.faint_bg_color = Color32::from_rgb(26, 26, 32);
+                v.override_text_color = Some(Color32::from_rgb(248, 250, 252));
+                v
+            }
+        };
+        // Snap glyphs to whole pixels at 1x scale instead of 4-bin subpixel
+        // rasterization, which smears vertical stems on low-DPI displays.
+        v.text_options.subpixel_binning = false;
+        v
+    }
+}
+
 struct OpenDocument {
     info: DocInfo,
     current_page: u32,
@@ -44,6 +98,8 @@ struct OpenDocument {
     search_hits: Vec<SearchHit>,
     active_hit: Option<usize>,
     loaded_page_range: Option<(u32, u32)>,
+    chat: Vec<ChatItem>,
+    selection_snippet: String,
 }
 
 impl OpenDocument {
@@ -60,6 +116,8 @@ impl OpenDocument {
             search_hits: Vec::new(),
             active_hit: None,
             loaded_page_range: None,
+            chat: Vec::new(),
+            selection_snippet: String::new(),
         }
     }
 
@@ -109,7 +167,7 @@ enum ChatItem {
     User(String),
     Agent(String),
     Thought(String),
-    Tool(ToolCallView),
+    Tool(Box<ToolCallView>),
     SessionMessage {
         sender: Option<String>,
         recipient: Option<String>,
@@ -130,7 +188,8 @@ pub struct PresenterApp {
     active_doc_id: Option<DocId>,
     page_input: String,
     default_dpi: u32,
-    selection_snippet: String,
+    /// Zoom × native scale of the current frame; page renders are sized against it.
+    pixels_per_point: f32,
     doc_status: String,
     pending_loads: HashMap<u64, PendingLoad>,
     pending_searches: HashMap<u64, DocId>,
@@ -149,6 +208,7 @@ pub struct PresenterApp {
     plan: Vec<PlanEntryView>,
     subagents: Vec<SubagentView>,
     turn_active: bool,
+    active_turn_doc_id: Option<DocId>,
     turn_chat_start: usize,
     pending_sync_opens: VecDeque<PathBuf>,
     pending_sync_activate: Option<PathBuf>,
@@ -156,10 +216,14 @@ pub struct PresenterApp {
     pending_sync_docs: bool,
     active_sync_kind: Option<SyncKind>,
 
-    // Chat & interactive prompts
+    // Chat, themes & interactive prompts
+    theme: ThemeMode,
+    applied_theme: Option<ThemeMode>,
+    context_scope: ContextScope,
     prompt_input: String,
     focus_prompt_input: bool,
-    chat: Vec<ChatItem>,
+    global_chat: Vec<ChatItem>,
+    global_selection_snippet: String,
     show_left_sidebar: bool,
     show_chat_pane: bool,
     pending_permissions: Vec<PermissionRequestView>,
@@ -190,7 +254,7 @@ impl PresenterApp {
             active_doc_id: None,
             page_input: "1".to_string(),
             default_dpi: 120,
-            selection_snippet: String::new(),
+            pixels_per_point: 1.0,
             doc_status: "No document loaded".to_string(),
             pending_loads: HashMap::new(),
             pending_searches: HashMap::new(),
@@ -207,15 +271,20 @@ impl PresenterApp {
             plan: Vec::new(),
             subagents: Vec::new(),
             turn_active: false,
+            active_turn_doc_id: None,
             turn_chat_start: 0,
             pending_sync_opens: VecDeque::new(),
             pending_sync_activate: None,
             pending_sync_page: None,
             pending_sync_docs: false,
             active_sync_kind: None,
+            theme: ThemeMode::Dark,
+            applied_theme: None,
+            context_scope: ContextScope::ActiveDocument,
             prompt_input: String::new(),
             focus_prompt_input: false,
-            chat: Vec::new(),
+            global_chat: Vec::new(),
+            global_selection_snippet: String::new(),
             show_left_sidebar: true,
             show_chat_pane: true,
             pending_permissions: Vec::new(),
@@ -235,7 +304,9 @@ impl PresenterApp {
 
     fn active_doc(&self) -> Option<&OpenDocument> {
         let active_id = self.active_doc_id.as_ref()?;
-        self.open_docs.iter().find(|doc| &doc.info.doc_id == active_id)
+        self.open_docs
+            .iter()
+            .find(|doc| &doc.info.doc_id == active_id)
     }
 
     fn active_doc_mut(&mut self) -> Option<&mut OpenDocument> {
@@ -264,10 +335,10 @@ impl PresenterApp {
     }
 
     fn find_doc_for_agent_entry(&self, entry: &AgentDocEntry) -> Option<DocId> {
-        if let Some(path) = &entry.path {
-            if let Some(doc_id) = self.find_doc_by_path(path) {
-                return Some(doc_id);
-            }
+        if let Some(path) = &entry.path
+            && let Some(doc_id) = self.find_doc_by_path(path)
+        {
+            return Some(doc_id);
         }
         let by_filename: Vec<&OpenDocument> = self
             .open_docs
@@ -312,6 +383,85 @@ impl PresenterApp {
         self.active_sync_kind = None;
     }
 
+    fn chat_for_doc(&self, doc_id: Option<&DocId>) -> &[ChatItem] {
+        if let Some(id) = doc_id
+            && let Some(doc) = self.doc_by_id(id)
+        {
+            return &doc.chat;
+        }
+        &self.global_chat
+    }
+
+    fn chat_for_doc_mut(&mut self, doc_id: Option<&DocId>) -> &mut Vec<ChatItem> {
+        if let Some(id) = doc_id
+            && let Some(idx) = self.open_docs.iter().position(|doc| &doc.info.doc_id == id)
+        {
+            return &mut self.open_docs[idx].chat;
+        }
+        &mut self.global_chat
+    }
+
+    fn active_chat(&self) -> &[ChatItem] {
+        self.chat_for_doc(self.active_doc_id.as_ref())
+    }
+
+    fn turn_chat(&self) -> &[ChatItem] {
+        self.chat_for_doc(self.active_turn_doc_id.as_ref())
+    }
+
+    fn turn_chat_mut(&mut self) -> &mut Vec<ChatItem> {
+        let target = self.active_turn_doc_id.clone();
+        self.chat_for_doc_mut(target.as_ref())
+    }
+
+    fn clear_all_chats(&mut self) {
+        self.global_chat.clear();
+        for doc in &mut self.open_docs {
+            doc.chat.clear();
+        }
+        self.active_turn_doc_id = None;
+        self.turn_chat_start = 0;
+    }
+
+    fn current_expert_area(&self) -> Option<String> {
+        for option in &self.config_options {
+            let is_domain_like = option.category.as_deref() == Some("mode")
+                || matches!(
+                    option.id.to_ascii_lowercase().as_str(),
+                    "domain" | "expert" | "mode"
+                )
+                || option.name.to_ascii_lowercase().contains("domain")
+                || option.name.to_ascii_lowercase().contains("expert");
+            if is_domain_like
+                && let ConfigOptionKindView::Select {
+                    current_value,
+                    options,
+                } = &option.kind
+            {
+                let label = options
+                    .iter()
+                    .find(|choice| &choice.id == current_value)
+                    .map(|choice| choice.name.clone())
+                    .unwrap_or_else(|| current_value.clone());
+                if !label.trim().is_empty() {
+                    return Some(label);
+                }
+            }
+        }
+        if let Some(modes) = &self.modes {
+            let label = modes
+                .available
+                .iter()
+                .find(|m| m.id == modes.current_mode_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| modes.current_mode_id.clone());
+            if !label.trim().is_empty() {
+                return Some(label);
+            }
+        }
+        None
+    }
+
     fn connect_agent(&mut self) {
         if let Some(mut old) = self.acp.take() {
             old.shutdown();
@@ -324,7 +474,8 @@ impl PresenterApp {
         self.plan.clear();
         self.subagents.clear();
         self.turn_active = false;
-        self.turn_chat_start = self.chat.len();
+        self.active_turn_doc_id = None;
+        self.turn_chat_start = 0;
         self.reset_agent_doc_sync();
         self.pending_permissions.clear();
         self.pending_elicitations.clear();
@@ -425,8 +576,8 @@ impl PresenterApp {
 
         if sync_to_agent && !already_active {
             self.pending_sync_activate = Some(doc_path);
-            let page_already_loaded = loaded_range
-                .is_some_and(|(start, end)| (start..=end).contains(&current_page));
+            let page_already_loaded =
+                loaded_range.is_some_and(|(start, end)| (start..=end).contains(&current_page));
             if !page_already_loaded && (current_page > 1 || loaded_range.is_some()) {
                 self.pending_sync_page = Some((doc_id.clone(), current_page, None));
             } else {
@@ -482,6 +633,30 @@ impl PresenterApp {
         }
     }
 
+    /// Re-request page renders when zoom or the native scale changes, so page
+    /// textures stay one-to-one with screen pixels instead of being upscaled.
+    fn sync_pixels_per_point(&mut self, pixels_per_point: f32) {
+        if (self.pixels_per_point - pixels_per_point).abs() < f32::EPSILON {
+            return;
+        }
+        self.pixels_per_point = pixels_per_point;
+        let pending: Vec<(DocId, u32, u32)> = self
+            .open_docs
+            .iter()
+            .map(|doc| {
+                (
+                    doc.info.doc_id.clone(),
+                    doc.current_page,
+                    effective_render_dpi(doc.dpi, pixels_per_point),
+                )
+            })
+            .collect();
+        for (doc_id, page, dpi) in pending {
+            self.doc_service
+                .view_page(next_request_id(), doc_id, page, dpi, PageFormat::Rgba);
+        }
+    }
+
     fn seek_and_render(&mut self, doc_id: &DocId, page: u32) {
         let Some((clamped, dpi)) = self.doc_by_id_mut(doc_id).map(|doc| {
             let clamped = page.clamp(1, doc.info.page_count.max(1));
@@ -500,7 +675,7 @@ impl PresenterApp {
             next_request_id(),
             doc_id.clone(),
             clamped,
-            dpi,
+            effective_render_dpi(dpi, self.pixels_per_point),
             PageFormat::Rgba,
         );
     }
@@ -516,17 +691,17 @@ impl PresenterApp {
         if page == prev_page {
             return;
         }
-        if let Some((start, end)) = loaded_page_range {
-            if (start..=end).contains(&page) {
-                if self
-                    .pending_sync_page
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| id == doc_id)
-                {
-                    self.pending_sync_page = None;
-                }
-                return;
+        if let Some((start, end)) = loaded_page_range
+            && (start..=end).contains(&page)
+        {
+            if self
+                .pending_sync_page
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == doc_id)
+            {
+                self.pending_sync_page = None;
             }
+            return;
         }
         let direction = if sequential && page.abs_diff(prev_page) == 1 {
             if page < prev_page {
@@ -548,41 +723,48 @@ impl PresenterApp {
         if self.session_id.is_none() || self.turn_active {
             return;
         }
-        if let Some(path) = self.pending_sync_opens.front().cloned() {
-            if self.has_command("open") {
-                self.pending_sync_opens.pop_front();
-                if self.pending_sync_activate.as_ref() == Some(&path) {
-                    self.pending_sync_activate = None;
-                }
-                self.pending_sync_docs = false;
-                if self.pending_sync_page.as_ref().is_some_and(|(id, page, _)| {
-                    *page == 1 && self.find_doc_by_path(&path).as_ref() == Some(id)
-                }) {
-                    self.pending_sync_page = None;
-                }
-                self.active_sync_kind = Some(SyncKind::Open);
-                self.send_prompt_text(format_open_command(&path));
-                return;
-            }
-        }
-        if let Some(path) = self.pending_sync_activate.clone() {
-            if self.has_command("open") {
+        if let Some(path) = self.pending_sync_opens.front().cloned()
+            && self.has_command("open")
+        {
+            self.pending_sync_opens.pop_front();
+            if self.pending_sync_activate.as_ref() == Some(&path) {
                 self.pending_sync_activate = None;
-                self.pending_sync_docs = false;
-                if self.pending_sync_page.as_ref().is_some_and(|(id, page, _)| {
-                    *page == 1 && self.find_doc_by_path(&path).as_ref() == Some(id)
-                }) {
-                    self.pending_sync_page = None;
-                }
-                self.active_sync_kind = Some(SyncKind::Open);
-                self.send_prompt_text(format_open_command(&path));
-                return;
             }
+            self.pending_sync_docs = false;
+            let target_doc_id = self.find_doc_by_path(&path);
+            if self
+                .pending_sync_page
+                .as_ref()
+                .is_some_and(|(id, page, _)| *page == 1 && target_doc_id.as_ref() == Some(id))
+            {
+                self.pending_sync_page = None;
+            }
+            self.active_sync_kind = Some(SyncKind::Open);
+            self.send_internal_sync_prompt(format_open_command(&path), target_doc_id);
+            return;
+        }
+        if let Some(path) = self.pending_sync_activate.clone()
+            && self.has_command("open")
+        {
+            self.pending_sync_activate = None;
+            self.pending_sync_docs = false;
+            let target_doc_id = self.find_doc_by_path(&path);
+            if self
+                .pending_sync_page
+                .as_ref()
+                .is_some_and(|(id, page, _)| *page == 1 && target_doc_id.as_ref() == Some(id))
+            {
+                self.pending_sync_page = None;
+            }
+            self.active_sync_kind = Some(SyncKind::Open);
+            self.send_internal_sync_prompt(format_open_command(&path), target_doc_id);
+            return;
         }
         if self.pending_sync_docs && self.has_command("docs") {
             self.pending_sync_docs = false;
             self.active_sync_kind = Some(SyncKind::Docs);
-            self.send_prompt_text("/docs".to_string());
+            let target_doc_id = self.active_doc_id.clone();
+            self.send_internal_sync_prompt("/docs".to_string(), target_doc_id);
             return;
         }
         if let Some((doc_id, page, direction)) = self.pending_sync_page.clone() {
@@ -593,27 +775,26 @@ impl PresenterApp {
             if let Some((start, end)) = self
                 .doc_by_id(&doc_id)
                 .and_then(|doc| doc.loaded_page_range)
+                && (start..=end).contains(&page)
             {
-                if (start..=end).contains(&page) {
-                    self.pending_sync_page = None;
-                    return;
-                }
+                self.pending_sync_page = None;
+                return;
             }
             match direction {
                 Some(MoreDirection::Up) if self.has_command("more") => {
                     self.pending_sync_page = None;
                     self.active_sync_kind = Some(SyncKind::More);
-                    self.send_prompt_text("/more up".to_string());
+                    self.send_internal_sync_prompt("/more up".to_string(), Some(doc_id));
                 }
                 Some(MoreDirection::Down) if self.has_command("more") => {
                     self.pending_sync_page = None;
                     self.active_sync_kind = Some(SyncKind::More);
-                    self.send_prompt_text("/more down".to_string());
+                    self.send_internal_sync_prompt("/more down".to_string(), Some(doc_id));
                 }
                 _ if self.has_command("page") => {
                     self.pending_sync_page = None;
                     self.active_sync_kind = Some(SyncKind::Page);
-                    self.send_prompt_text(format!("/page {page}"));
+                    self.send_internal_sync_prompt(format!("/page {page}"), Some(doc_id));
                 }
                 _ => {}
             }
@@ -637,10 +818,10 @@ impl PresenterApp {
                 if let Some(existing_id) = self.find_doc_by_path(&doc_path) {
                     // Deduplicate concurrent loads of the same file.
                     self.doc_service.close(next_request_id(), info.doc_id);
-                    if let Some(range) = initial_loaded_range {
-                        if let Some(doc) = self.doc_by_id_mut(&existing_id) {
-                            doc.loaded_page_range = Some(range);
-                        }
+                    if let Some(range) = initial_loaded_range
+                        && let Some(doc) = self.doc_by_id_mut(&existing_id)
+                    {
+                        doc.loaded_page_range = Some(range);
                     }
                     if activate || self.active_doc_id.is_none() {
                         self.activate_document(&existing_id, sync_to_agent);
@@ -668,10 +849,10 @@ impl PresenterApp {
                 }
 
                 self.seek_and_render(&doc_id, target_page);
-                if initial_highlight.is_some() {
-                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
-                        doc.highlight_rect = initial_highlight;
-                    }
+                if initial_highlight.is_some()
+                    && let Some(doc) = self.doc_by_id_mut(&doc_id)
+                {
+                    doc.highlight_rect = initial_highlight;
                 }
 
                 if sync_to_agent {
@@ -703,18 +884,19 @@ impl PresenterApp {
                     return;
                 }
                 if let Some(rgba) = &render.rgba {
-                    if render.width > 0 && render.height > 0 {
-                        if let Some(ctx) = ctx {
-                            let image = ColorImage::from_rgba_unmultiplied(
-                                [render.width as usize, render.height as usize],
-                                rgba,
-                            );
-                            doc.page_texture = Some(ctx.load_texture(
-                                format!("sqwakvox-doc-page-{}", doc_id),
-                                image,
-                                TextureOptions::LINEAR,
-                            ));
-                        }
+                    if render.width > 0
+                        && render.height > 0
+                        && let Some(ctx) = ctx
+                    {
+                        let image = ColorImage::from_rgba_unmultiplied(
+                            [render.width as usize, render.height as usize],
+                            rgba,
+                        );
+                        doc.page_texture = Some(ctx.load_texture(
+                            format!("sqwakvox-doc-page-{}", doc_id),
+                            image,
+                            TextureOptions::LINEAR,
+                        ));
                     }
                 } else {
                     doc.page_texture = None;
@@ -768,7 +950,11 @@ impl PresenterApp {
         }
     }
 
-    fn sync_agent_docs_from_reply(&mut self, reply_text: &str, sync_kind: Option<SyncKind>) -> bool {
+    fn sync_agent_docs_from_reply(
+        &mut self,
+        reply_text: &str,
+        sync_kind: Option<SyncKind>,
+    ) -> bool {
         if let Some(entries) = parse_agent_docs_list(reply_text) {
             let mut matched_ids = HashSet::new();
             let mut agent_active_id = None;
@@ -778,10 +964,10 @@ impl PresenterApp {
             for entry in &entries {
                 if let Some(doc_id) = self.find_doc_for_agent_entry(entry) {
                     matched_ids.insert(doc_id.clone());
-                    if let Some(range) = entry.page_range {
-                        if let Some(doc) = self.doc_by_id_mut(&doc_id) {
-                            doc.loaded_page_range = Some(range);
-                        }
+                    if let Some(range) = entry.page_range
+                        && let Some(doc) = self.doc_by_id_mut(&doc_id)
+                    {
+                        doc.loaded_page_range = Some(range);
                     }
                     if entry.active {
                         agent_active_id = Some(doc_id);
@@ -821,12 +1007,11 @@ impl PresenterApp {
                 }
             }
 
-            if !has_pending_gui_switch {
-                if let Some(target_id) = agent_active_id {
-                    if self.active_doc_id.as_ref() != Some(&target_id) {
-                        self.activate_document(&target_id, false);
-                    }
-                }
+            if !has_pending_gui_switch
+                && let Some(target_id) = agent_active_id
+                && self.active_doc_id.as_ref() != Some(&target_id)
+            {
+                self.activate_document(&target_id, false);
             }
             return true;
         }
@@ -889,21 +1074,26 @@ impl PresenterApp {
             }
             AcpEvent::PromptStarted { .. } => {
                 self.turn_active = true;
-                if self.turn_chat_start > self.chat.len() {
-                    self.turn_chat_start = self.chat.len();
+                let chat_len = self.turn_chat().len();
+                if self.turn_chat_start > chat_len {
+                    self.turn_chat_start = chat_len;
                 }
             }
             AcpEvent::PromptFinished { stop_reason, .. } => {
                 self.turn_active = false;
                 let sync_kind = self.active_sync_kind.take();
-                let turn_start = self.turn_chat_start.min(self.chat.len());
-                let turn_replies: Vec<String> = self.chat[turn_start..]
-                    .iter()
-                    .filter_map(|item| match item {
-                        ChatItem::Agent(text) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect();
+                let turn_doc_id = self.active_turn_doc_id.clone();
+                let turn_replies: Vec<String> = {
+                    let chat = self.turn_chat();
+                    let turn_start = self.turn_chat_start.min(chat.len());
+                    chat[turn_start..]
+                        .iter()
+                        .filter_map(|item| match item {
+                            ChatItem::Agent(text) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                };
                 let mut synced = false;
                 for reply in turn_replies.iter().rev() {
                     if self.sync_agent_docs_from_reply(reply, sync_kind) {
@@ -926,19 +1116,28 @@ impl PresenterApp {
                         sync_kind,
                         Some(SyncKind::Open | SyncKind::Page | SyncKind::More)
                     ) {
-                        if let Some(doc) = self.active_doc_mut() {
+                        let doc = match turn_doc_id.as_ref() {
+                            Some(id) => self.doc_by_id_mut(id),
+                            None => None,
+                        };
+                        let doc = match doc {
+                            Some(doc) => Some(doc),
+                            None => self.active_doc_mut(),
+                        };
+                        if let Some(doc) = doc {
                             doc.loaded_page_range = None;
                         }
                     }
                     self.pending_sync_docs = true;
                 }
                 if stop_reason != "endturn" && stop_reason != "end_turn" {
-                    self.chat.push(ChatItem::Notice {
+                    self.turn_chat_mut().push(ChatItem::Notice {
                         severity: "info".to_string(),
                         title: format!("Turn finished ({stop_reason})"),
                         description: None,
                     });
                 }
+                self.active_turn_doc_id = None;
             }
             AcpEvent::Update { update, .. } => self.handle_ui_update(update),
             AcpEvent::PermissionRequest(req) => {
@@ -965,7 +1164,7 @@ impl PresenterApp {
                 self.pending_elicitations.push(req);
             }
             AcpEvent::Error(error) => {
-                self.chat.push(ChatItem::Notice {
+                self.turn_chat_mut().push(ChatItem::Notice {
                     severity: "error".to_string(),
                     title: "ACP Error".to_string(),
                     description: Some(error),
@@ -973,6 +1172,7 @@ impl PresenterApp {
             }
             AcpEvent::Disconnected(reason) => {
                 self.turn_active = false;
+                self.active_turn_doc_id = None;
                 self.acp_status = format!("Disconnected: {reason}");
             }
         }
@@ -980,23 +1180,25 @@ impl PresenterApp {
 
     fn handle_ui_update(&mut self, update: UiUpdate) {
         match update {
-            UiUpdate::UserMessage(text) => self.chat.push(ChatItem::User(text)),
+            UiUpdate::UserMessage(text) => self.turn_chat_mut().push(ChatItem::User(text)),
             UiUpdate::AgentMessage(chunk) => {
-                if let Some(ChatItem::Agent(existing)) = self.chat.last_mut() {
+                let chat = self.turn_chat_mut();
+                if let Some(ChatItem::Agent(existing)) = chat.last_mut() {
                     existing.push_str(&chunk);
                 } else {
-                    self.chat.push(ChatItem::Agent(chunk));
+                    chat.push(ChatItem::Agent(chunk));
                 }
             }
             UiUpdate::AgentThought(chunk) => {
-                if let Some(ChatItem::Thought(existing)) = self.chat.last_mut() {
+                let chat = self.turn_chat_mut();
+                if let Some(ChatItem::Thought(existing)) = chat.last_mut() {
                     existing.push_str(&chunk);
                 } else {
-                    self.chat.push(ChatItem::Thought(chunk));
+                    chat.push(ChatItem::Thought(chunk));
                 }
             }
-            UiUpdate::ToolCall(call) => self.chat.push(ChatItem::Tool(call)),
-            UiUpdate::ToolCallUpdate(delta) => apply_tool_update(&mut self.chat, delta),
+            UiUpdate::ToolCall(call) => self.turn_chat_mut().push(ChatItem::Tool(Box::new(call))),
+            UiUpdate::ToolCallUpdate(delta) => apply_tool_update(self.turn_chat_mut(), delta),
             UiUpdate::Plan(entries) => self.plan = entries,
             UiUpdate::PlanRemoved => self.plan.clear(),
             UiUpdate::AvailableCommands(commands) => self.commands = commands,
@@ -1027,7 +1229,7 @@ impl PresenterApp {
                 text,
                 ..
             } => {
-                self.chat.push(ChatItem::SessionMessage {
+                self.turn_chat_mut().push(ChatItem::SessionMessage {
                     sender,
                     recipient,
                     text,
@@ -1043,9 +1245,7 @@ impl PresenterApp {
                     .as_deref()
                     .map(DocId::new)
                     .filter(|id| self.doc_by_id(id).is_some());
-                let target_by_path = path
-                    .as_deref()
-                    .and_then(|p| self.find_doc_by_path(p));
+                let target_by_path = path.as_deref().and_then(|p| self.find_doc_by_path(p));
 
                 if let Some(existing_id) = target_by_id.or(target_by_path) {
                     self.activate_document(&existing_id, false);
@@ -1077,13 +1277,74 @@ impl PresenterApp {
                 title,
                 description,
             } => {
-                self.chat.push(ChatItem::Notice {
+                self.turn_chat_mut().push(ChatItem::Notice {
                     severity,
                     title,
                     description,
                 });
             }
             UiUpdate::Unknown(_) => {}
+        }
+    }
+
+    fn build_prompt_context(
+        &self,
+        target_doc_id: Option<&DocId>,
+        force_single_doc: bool,
+    ) -> PromptContext {
+        let target = target_doc_id
+            .and_then(|id| self.doc_by_id(id))
+            .or_else(|| self.active_doc());
+        let selection = target
+            .map(|d| d.selection_snippet.as_str())
+            .unwrap_or(self.global_selection_snippet.as_str());
+        let selection = (!selection.trim().is_empty()).then(|| selection.to_string());
+
+        let use_all_open = !force_single_doc
+            && self.context_scope == ContextScope::AllOpenDocuments
+            && self.open_docs.len() > 1;
+
+        let documents = if use_all_open {
+            let mut docs = Vec::with_capacity(self.open_docs.len());
+            if let Some(active) = target {
+                docs.push(DocumentContextRef {
+                    doc_id: active.info.doc_id.0.clone(),
+                    doc_path: active.info.path.clone(),
+                    page: active.current_page,
+                    page_count: active.info.page_count,
+                    active: true,
+                });
+            }
+            for doc in &self.open_docs {
+                if target.is_some_and(|active| active.info.doc_id == doc.info.doc_id) {
+                    continue;
+                }
+                docs.push(DocumentContextRef {
+                    doc_id: doc.info.doc_id.0.clone(),
+                    doc_path: doc.info.path.clone(),
+                    page: doc.current_page,
+                    page_count: doc.info.page_count,
+                    active: false,
+                });
+            }
+            docs
+        } else {
+            Vec::new()
+        };
+
+        PromptContext {
+            doc_id: target.map(|d| d.info.doc_id.0.clone()),
+            doc_path: target.map(|d| d.info.path.clone()),
+            page: target.map(|d| d.current_page),
+            page_count: target.map(|d| d.info.page_count),
+            selection,
+            scope: if use_all_open {
+                ContextScope::AllOpenDocuments
+            } else {
+                ContextScope::ActiveDocument
+            },
+            expert_area: use_all_open.then(|| self.current_expert_area()).flatten(),
+            documents,
         }
     }
 
@@ -1095,10 +1356,7 @@ impl PresenterApp {
         self.prompt_input.clear();
         if text == "/close" || text.starts_with("/close ") {
             self.active_sync_kind = Some(SyncKind::UserClose);
-        } else if text == "/switch"
-            || text.starts_with("/switch ")
-            || text.starts_with("/open ")
-        {
+        } else if text == "/switch" || text.starts_with("/switch ") || text.starts_with("/open ") {
             self.active_sync_kind = Some(SyncKind::UserDocCommand);
         }
         self.send_prompt_text(text);
@@ -1106,26 +1364,51 @@ impl PresenterApp {
 
     fn send_prompt_text(&mut self, text: String) {
         let display_text = redact_key_command(&text);
-        self.send_prompt_with_display(text, display_text);
+        let target_doc_id = self.active_doc_id.clone();
+        self.send_prompt_with_display(text, display_text, target_doc_id, false);
     }
 
-    fn send_prompt_with_display(&mut self, text: String, display_text: String) {
-        let Some(client) = &self.acp else {
+    fn send_internal_sync_prompt(&mut self, text: String, target_doc_id: Option<DocId>) {
+        let display_text = redact_key_command(&text);
+        self.send_prompt_with_display(text, display_text, target_doc_id, true);
+    }
+
+    fn send_prompt_with_display(
+        &mut self,
+        text: String,
+        display_text: String,
+        target_doc_id: Option<DocId>,
+        force_single_doc: bool,
+    ) {
+        if self.acp.is_none() {
             return;
+        }
+        let context = self.build_prompt_context(target_doc_id.as_ref(), force_single_doc);
+        let chat_label = if !force_single_doc
+            && context.scope == ContextScope::AllOpenDocuments
+            && context.documents.len() > 1
+        {
+            match &context.expert_area {
+                Some(area) => format!(
+                    "[All {} docs · {area}]\n{display_text}",
+                    context.documents.len()
+                ),
+                None => format!("[All {} docs]\n{display_text}", context.documents.len()),
+            }
+        } else {
+            display_text
         };
-        let active = self.active_doc();
-        let context = PromptContext {
-            doc_id: active.map(|d| d.info.doc_id.0.clone()),
-            doc_path: active.map(|d| d.info.path.clone()),
-            page: active.map(|d| d.current_page),
-            page_count: active.map(|d| d.info.page_count),
-            selection: (!self.selection_snippet.trim().is_empty())
-                .then(|| self.selection_snippet.clone()),
+        self.active_turn_doc_id = target_doc_id.clone();
+        let turn_chat_start = {
+            let chat = self.chat_for_doc_mut(target_doc_id.as_ref());
+            chat.push(ChatItem::User(chat_label));
+            chat.len()
         };
-        self.chat.push(ChatItem::User(display_text));
-        self.turn_chat_start = self.chat.len();
+        self.turn_chat_start = turn_chat_start;
         self.turn_active = true;
-        client.send(AcpCommand::Prompt { text, context });
+        if let Some(client) = &self.acp {
+            client.send(AcpCommand::Prompt { text, context });
+        }
     }
 
     fn tab_label(&self, doc: &OpenDocument) -> String {
@@ -1181,7 +1464,14 @@ impl PresenterApp {
 }
 
 impl eframe::App for PresenterApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Runs outside the frame: theme application, event polling, and repaint requests.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_pixels_per_point(ctx.pixels_per_point());
+        if self.applied_theme != Some(self.theme) {
+            ctx.set_visuals(self.theme.visuals());
+            self.applied_theme = Some(self.theme);
+        }
+
         self.poll_doc_events(ctx);
         self.poll_acp_events();
         self.flush_pending_sync();
@@ -1189,15 +1479,19 @@ impl eframe::App for PresenterApp {
         if self.turn_active {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
+    }
 
-        self.render_top_bar(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_pixels_per_point(ui.ctx().pixels_per_point());
+        self.render_top_bar(ui);
         if self.show_left_sidebar {
-            self.render_left_sidebar(ctx);
+            self.render_left_sidebar(ui);
         }
         if self.show_chat_pane {
-            self.render_right_chat_pane(ctx);
+            self.render_right_chat_pane(ui);
         }
-        self.render_center_document(ctx);
+        self.render_center_document(ui);
+        let ctx = ui.ctx();
         self.render_key_modal(ctx);
         self.render_permission_modal(ctx);
         self.render_elicitation_modal(ctx);
@@ -1205,8 +1499,8 @@ impl eframe::App for PresenterApp {
 }
 
 impl PresenterApp {
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let docs_btn_label = if self.open_docs.is_empty() {
                     "◧ Docs".to_string()
@@ -1240,14 +1534,14 @@ impl PresenterApp {
                     if ui.button("◀").clicked() && current_page > 1 {
                         self.navigate_to_page(&doc_id, current_page - 1, true);
                     }
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.page_input).desired_width(40.0),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Ok(page) = self.page_input.trim().parse::<u32>() {
-                            let clamped = page.clamp(1, page_count);
-                            self.navigate_to_page(&doc_id, clamped, false);
-                        }
+                    let resp = ui
+                        .add(egui::TextEdit::singleline(&mut self.page_input).desired_width(40.0));
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && let Ok(page) = self.page_input.trim().parse::<u32>()
+                    {
+                        let clamped = page.clamp(1, page_count);
+                        self.navigate_to_page(&doc_id, clamped, false);
                     }
                     ui.label(format!("/ {page_count}"));
                     if ui.button("▶").clicked() && current_page < page_count {
@@ -1312,6 +1606,16 @@ impl PresenterApp {
                         {
                             self.show_chat_pane = !self.show_chat_pane;
                         }
+                        egui::ComboBox::from_id_salt("theme_combo")
+                            .width(96.0)
+                            .selected_text(format!("Theme: {}", self.theme.label()))
+                            .show_ui(ui, |ui| {
+                                for mode in ThemeMode::ALL {
+                                    ui.selectable_value(&mut self.theme, mode, mode.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Switch UI color theme");
                         if let Some(usage) = &self.usage {
                             let cost = usage
                                 .cost
@@ -1327,7 +1631,9 @@ impl PresenterApp {
                             egui::TextEdit::singleline(&mut self.agent_command)
                                 .desired_width(160.0),
                         )
-                        .on_hover_text("ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)");
+                        .on_hover_text(
+                            "ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)",
+                        );
                         if self.has_command("key")
                             && ui
                                 .selectable_label(self.show_key_modal, "🔑 Key")
@@ -1347,11 +1653,9 @@ impl PresenterApp {
                                         .find(|choice| &choice.id == current_value)
                                         .map(|choice| choice.name.clone())
                                         .unwrap_or_else(|| current_value.clone());
-                                    let combo = egui::ComboBox::from_id_salt(format!(
-                                        "cfg_{}",
-                                        option.id
-                                    ))
-                                    .selected_text(selected_label);
+                                    let combo =
+                                        egui::ComboBox::from_id_salt(format!("cfg_{}", option.id))
+                                            .selected_text(selected_label);
                                     combo
                                         .show_ui(ui, |ui| {
                                             for choice in options {
@@ -1368,24 +1672,21 @@ impl PresenterApp {
                                                 if let Some(desc) = &choice.description {
                                                     resp = resp.on_hover_text(desc);
                                                 }
-                                                if resp.clicked() {
-                                                    if let Some(client) = &self.acp {
-                                                        client.send(AcpCommand::SetConfigOption {
-                                                            config_id: option.id.clone(),
-                                                            value: ConfigOptionValue::Select(
-                                                                choice.id.clone(),
-                                                            ),
-                                                        });
-                                                    }
+                                                if resp.clicked()
+                                                    && let Some(client) = &self.acp
+                                                {
+                                                    client.send(AcpCommand::SetConfigOption {
+                                                        config_id: option.id.clone(),
+                                                        value: ConfigOptionValue::Select(
+                                                            choice.id.clone(),
+                                                        ),
+                                                    });
                                                 }
                                             }
                                         })
                                         .response
                                         .on_hover_text(
-                                            option
-                                                .description
-                                                .as_deref()
-                                                .unwrap_or(&option.name),
+                                            option.description.as_deref().unwrap_or(&option.name),
                                         );
                                 }
                                 ConfigOptionKindView::Boolean { current_value } => {
@@ -1394,13 +1695,13 @@ impl PresenterApp {
                                     if let Some(desc) = &option.description {
                                         resp = resp.on_hover_text(desc);
                                     }
-                                    if resp.changed() {
-                                        if let Some(client) = &self.acp {
-                                            client.send(AcpCommand::SetConfigOption {
-                                                config_id: option.id.clone(),
-                                                value: ConfigOptionValue::Boolean(checked),
-                                            });
-                                        }
+                                    if resp.changed()
+                                        && let Some(client) = &self.acp
+                                    {
+                                        client.send(AcpCommand::SetConfigOption {
+                                            config_id: option.id.clone(),
+                                            value: ConfigOptionValue::Boolean(checked),
+                                        });
                                     }
                                 }
                             }
@@ -1416,12 +1717,11 @@ impl PresenterApp {
                                                 &mode.name,
                                             )
                                             .clicked()
+                                            && let Some(client) = &self.acp
                                         {
-                                            if let Some(client) = &self.acp {
-                                                client.send(AcpCommand::SetMode {
-                                                    mode_id: mode.id.clone(),
-                                                });
-                                            }
+                                            client.send(AcpCommand::SetMode {
+                                                mode_id: mode.id.clone(),
+                                            });
                                         }
                                     }
                                 });
@@ -1437,14 +1737,14 @@ impl PresenterApp {
         });
     }
 
-    fn render_left_sidebar(&mut self, ctx: &egui::Context) {
+    fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
         let mut switch_to: Option<DocId> = None;
         let mut close_id: Option<DocId> = None;
         let mut sync_from_agent = false;
 
-        egui::SidePanel::left("left_sidebar")
-            .default_width(250.0)
-            .show(ctx, |ui| {
+        egui::Panel::left("left_sidebar")
+            .default_size(250.0)
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading("Documents");
@@ -1493,9 +1793,8 @@ impl PresenterApp {
                                 if is_active {
                                     text = text.strong();
                                 }
-                                let resp = ui
-                                    .selectable_label(is_active, text)
-                                    .on_hover_text(hover);
+                                let resp =
+                                    ui.selectable_label(is_active, text).on_hover_text(hover);
                                 if resp.clicked() {
                                     switch_to = Some(doc_id.clone());
                                 }
@@ -1518,22 +1817,24 @@ impl PresenterApp {
                         }
                     }
 
-                    if let Some((doc_id, current_page, outline)) = self
-                        .active_doc()
-                        .map(|doc| (doc.info.doc_id.clone(), doc.current_page, doc.info.outline.clone()))
+                    if let Some((doc_id, current_page, outline)) = self.active_doc().map(|doc| {
+                        (
+                            doc.info.doc_id.clone(),
+                            doc.current_page,
+                            doc.info.outline.clone(),
+                        )
+                    }) && !outline.is_empty()
                     {
-                        if !outline.is_empty() {
-                            ui.separator();
-                            ui.strong("Outline");
-                            for item in &outline {
-                                let indent = "  ".repeat(item.level.saturating_sub(1) as usize);
-                                let label = format!("{indent}{} (p.{})", item.title, item.page);
-                                if ui
-                                    .selectable_label(current_page == item.page, label)
-                                    .clicked()
-                                {
-                                    self.navigate_to_page(&doc_id, item.page, false);
-                                }
+                        ui.separator();
+                        ui.strong("Outline");
+                        for item in &outline {
+                            let indent = "  ".repeat(item.level.saturating_sub(1) as usize);
+                            let label = format!("{indent}{} (p.{})", item.title, item.page);
+                            if ui
+                                .selectable_label(current_page == item.page, label)
+                                .clicked()
+                            {
+                                self.navigate_to_page(&doc_id, item.page, false);
                             }
                         }
                     }
@@ -1544,24 +1845,23 @@ impl PresenterApp {
                             doc.active_hit,
                             doc.search_hits.clone(),
                         )
-                    }) {
-                        if !hits.is_empty() {
-                            ui.separator();
-                            ui.strong("Search Hits");
-                            for (idx, hit) in hits.iter().enumerate() {
-                                let selected = active_hit == Some(idx);
-                                if ui
-                                    .selectable_label(
-                                        selected,
-                                        format!("p.{}: {}", hit.page, hit.snippet),
-                                    )
-                                    .clicked()
-                                {
-                                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
-                                        doc.active_hit = Some(idx);
-                                    }
-                                    self.navigate_to_page(&doc_id, hit.page, false);
+                    }) && !hits.is_empty()
+                    {
+                        ui.separator();
+                        ui.strong("Search Hits");
+                        for (idx, hit) in hits.iter().enumerate() {
+                            let selected = active_hit == Some(idx);
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    format!("p.{}: {}", hit.page, hit.snippet),
+                                )
+                                .clicked()
+                            {
+                                if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                                    doc.active_hit = Some(idx);
                                 }
+                                self.navigate_to_page(&doc_id, hit.page, false);
                             }
                         }
                     }
@@ -1586,7 +1886,10 @@ impl PresenterApp {
                             let title = sub.title.as_deref().unwrap_or(&sub.session_id);
                             ui.group(|ui| {
                                 ui.label(RichText::new(title).strong());
-                                ui.label(RichText::new(format!("{} · {}", sub.session_id, sub.state)).small());
+                                ui.label(
+                                    RichText::new(format!("{} · {}", sub.session_id, sub.state))
+                                        .small(),
+                                );
                                 if let Some(desc) = &sub.description {
                                     ui.label(RichText::new(desc).small());
                                 }
@@ -1607,12 +1910,12 @@ impl PresenterApp {
         }
     }
 
-    fn render_center_document(&mut self, ctx: &egui::Context) {
+    fn render_center_document(&mut self, ui: &mut egui::Ui) {
         let mut switch_to: Option<DocId> = None;
         let mut close_id: Option<DocId> = None;
         let mut open_another = false;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             if !self.open_docs.is_empty() {
                 let tabs: Vec<(DocId, String, String, u32, u32, bool)> = self
                     .open_docs
@@ -1702,7 +2005,11 @@ impl PresenterApp {
             egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
                 if let Some(doc) = self.active_doc() {
                     if let Some(texture) = &doc.page_texture {
-                        let size = texture.size_vec2();
+                        let size = page_display_size(
+                            texture.resolution_vec2(),
+                            doc.dpi,
+                            self.pixels_per_point,
+                        );
                         let response = ui.image((texture.id(), size));
                         if let Some(rect) = &doc.highlight_rect {
                             let r = response.rect;
@@ -1750,10 +2057,31 @@ impl PresenterApp {
         }
     }
 
-    fn render_right_chat_pane(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("chat_pane")
-            .default_width(390.0)
-            .show(ctx, |ui| {
+    fn render_right_chat_pane(&mut self, ui: &mut egui::Ui) {
+        let dark_mode = self.theme.is_dark();
+        let active_doc_label = self
+            .active_doc()
+            .map(|doc| self.tab_label(doc))
+            .unwrap_or_else(|| "General (no document)".to_string());
+        let active_turn_other_doc = if self.turn_active {
+            match (&self.active_turn_doc_id, &self.active_doc_id) {
+                (Some(turn_id), active_id) if active_id.as_ref() != Some(turn_id) => {
+                    self.doc_by_id(turn_id).map(|doc| self.tab_label(doc))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let expert_area = self.current_expert_area();
+        let open_doc_count = self.open_docs.len();
+        if open_doc_count <= 1 && self.context_scope == ContextScope::AllOpenDocuments {
+            self.context_scope = ContextScope::ActiveDocument;
+        }
+
+        egui::Panel::right("chat_pane")
+            .default_size(390.0)
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("ACP Chat");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1765,64 +2093,106 @@ impl PresenterApp {
                             self.show_chat_pane = false;
                         }
                         if ui.button("New Session").clicked() {
-                            if let Some(client) = &self.acp {
-                                self.chat.clear();
+                            if self.acp.is_some() {
+                                self.clear_all_chats();
                                 self.plan.clear();
                                 self.subagents.clear();
-                                self.turn_chat_start = 0;
-                                client.send(AcpCommand::NewSession);
+                                if let Some(client) = &self.acp {
+                                    client.send(AcpCommand::NewSession);
+                                }
                             }
                             self.reset_agent_doc_sync();
                         }
-                        if self.turn_active && ui.button("Cancel").clicked() {
-                            if let Some(client) = &self.acp {
-                                client.send(AcpCommand::Cancel);
-                            }
+                        if self.turn_active
+                            && ui.button("Cancel").clicked()
+                            && let Some(client) = &self.acp
+                        {
+                            client.send(AcpCommand::Cancel);
                         }
                     });
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Doc: {active_doc_label}"))
+                            .small()
+                            .strong(),
+                    );
+                    if let Some(other_title) = &active_turn_other_doc {
+                        ui.label(
+                            RichText::new(format!("· busy on {other_title}"))
+                                .small()
+                                .italics(),
+                        );
+                    }
+                });
                 ui.separator();
 
-                let available_height = (ui.available_height() - 150.0).max(120.0);
+                let chat_scroll_id = self
+                    .active_doc_id
+                    .as_ref()
+                    .map(|id| format!("chat_scroll_{id}"))
+                    .unwrap_or_else(|| "chat_scroll_global".to_string());
+                let available_height = (ui.available_height() - 180.0).max(120.0);
                 egui::ScrollArea::vertical()
+                    .id_salt(chat_scroll_id)
                     .max_height(available_height)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for item in &self.chat {
+                        let chat_items = self.active_chat().to_vec();
+                        if chat_items.is_empty() {
+                            ui.label(
+                                RichText::new("No messages for this document yet.")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        for item in &chat_items {
                             match item {
                                 ChatItem::User(text) => {
                                     ui.group(|ui| {
                                         ui.label(RichText::new("You").strong());
-                                        render_chat_text(ui, text, false);
+                                        render_chat_text(ui, text, false, dark_mode);
                                     });
                                 }
                                 ChatItem::Agent(text) => {
                                     ui.group(|ui| {
                                         ui.label(RichText::new("Agent").strong());
-                                        render_chat_text(ui, text, false);
+                                        render_chat_text(ui, text, false, dark_mode);
                                     });
                                 }
                                 ChatItem::Thought(text) => {
                                     ui.collapsing("Thinking trace", |ui| {
-                                        render_chat_text(ui, text, true);
+                                        render_chat_text(ui, text, true, dark_mode);
                                     });
                                 }
                                 ChatItem::Tool(call) => {
                                     ui.group(|ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new(format!("[{}]", call.kind)).monospace());
+                                            ui.label(
+                                                RichText::new(format!("[{}]", call.kind))
+                                                    .monospace(),
+                                            );
                                             ui.label(RichText::new(&call.title).strong());
-                                            ui.label(RichText::new(format!("({})", call.status)).small());
+                                            ui.label(
+                                                RichText::new(format!("({})", call.status)).small(),
+                                            );
                                         });
                                         for loc in &call.locations {
                                             let line = loc
                                                 .line
                                                 .map(|l| format!(":{l}"))
                                                 .unwrap_or_default();
-                                            ui.label(RichText::new(format!("{}{}", loc.path.display(), line)).small());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}{}",
+                                                    loc.path.display(),
+                                                    line
+                                                ))
+                                                .small(),
+                                            );
                                         }
                                         for body in &call.content {
-                                            render_chat_text(ui, body, true);
+                                            render_chat_text(ui, body, true, dark_mode);
                                         }
                                     });
                                 }
@@ -1838,7 +2208,7 @@ impl PresenterApp {
                                     );
                                     ui.group(|ui| {
                                         ui.label(RichText::new(route).small().strong());
-                                        render_chat_text(ui, text, false);
+                                        render_chat_text(ui, text, false, dark_mode);
                                     });
                                 }
                                 ChatItem::Notice {
@@ -1847,9 +2217,11 @@ impl PresenterApp {
                                     description,
                                 } => {
                                     ui.group(|ui| {
-                                        ui.label(RichText::new(format!("[{severity}] {title}")).strong());
+                                        ui.label(
+                                            RichText::new(format!("[{severity}] {title}")).strong(),
+                                        );
                                         if let Some(desc) = description {
-                                            render_chat_text(ui, desc, true);
+                                            render_chat_text(ui, desc, true, dark_mode);
                                         }
                                     });
                                 }
@@ -1873,14 +2245,52 @@ impl PresenterApp {
                     });
                 }
 
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Context:").small());
+                    ui.selectable_value(
+                        &mut self.context_scope,
+                        ContextScope::ActiveDocument,
+                        RichText::new("Active doc").small(),
+                    )
+                    .on_hover_text(
+                        "Attach only the currently active document to prompts (default)",
+                    );
+
+                    let all_label = match &expert_area {
+                        Some(area) if open_doc_count > 1 => {
+                            format!("All {open_doc_count} docs ({area})")
+                        }
+                        _ if open_doc_count > 1 => format!("All {open_doc_count} docs"),
+                        _ => "All open docs".to_string(),
+                    };
+                    ui.add_enabled_ui(open_doc_count > 1, |ui| {
+                        ui.selectable_value(
+                            &mut self.context_scope,
+                            ContextScope::AllOpenDocuments,
+                            RichText::new(all_label).small(),
+                        )
+                        .on_hover_text("Interrogate all open documents in the current expert area");
+                    });
+                });
+
+                let snippet = match self.active_doc_mut() {
+                    Some(doc) => &mut doc.selection_snippet,
+                    None => &mut self.global_selection_snippet,
+                };
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.selection_snippet)
+                    egui::TextEdit::singleline(snippet)
                         .hint_text("Optional selected snippet to attach as context...")
                         .desired_width(f32::INFINITY),
                 );
+                let prompt_hint =
+                    if self.context_scope == ContextScope::AllOpenDocuments && open_doc_count > 1 {
+                        "Ask across all open documents or run /command... (Ctrl+Enter to send)"
+                    } else {
+                        "Ask about the active document or run /command... (Ctrl+Enter to send)"
+                    };
                 let prompt_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.prompt_input)
-                        .hint_text("Ask about the active document or run /command... (Ctrl+Enter to send)")
+                        .hint_text(prompt_hint)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
@@ -1888,8 +2298,7 @@ impl PresenterApp {
                     prompt_resp.request_focus();
                     self.focus_prompt_input = false;
                 }
-                let ctrl_enter =
-                    ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+                let ctrl_enter = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     if ui.button("Send").clicked() || ctrl_enter {
                         self.send_prompt();
@@ -2070,32 +2479,28 @@ impl PresenterApp {
                         for field in &req.fields {
                             match &field.kind {
                                 ElicitationFieldKind::Boolean => {
-                                    let b = *self
-                                        .elicitation_bools
-                                        .get(&field.key)
-                                        .unwrap_or(&false);
+                                    let b =
+                                        *self.elicitation_bools.get(&field.key).unwrap_or(&false);
                                     values.insert(field.key.clone(), Value::Bool(b));
                                 }
                                 ElicitationFieldKind::Integer => {
-                                    if let Some(raw) = self.elicitation_values.get(&field.key) {
-                                        if let Ok(num) = raw.trim().parse::<i64>() {
-                                            values.insert(field.key.clone(), Value::from(num));
-                                        }
+                                    if let Some(raw) = self.elicitation_values.get(&field.key)
+                                        && let Ok(num) = raw.trim().parse::<i64>()
+                                    {
+                                        values.insert(field.key.clone(), Value::from(num));
                                     }
                                 }
                                 ElicitationFieldKind::Number => {
-                                    if let Some(raw) = self.elicitation_values.get(&field.key) {
-                                        if let Ok(num) = raw.trim().parse::<f64>() {
-                                            values.insert(field.key.clone(), Value::from(num));
-                                        }
+                                    if let Some(raw) = self.elicitation_values.get(&field.key)
+                                        && let Ok(num) = raw.trim().parse::<f64>()
+                                    {
+                                        values.insert(field.key.clone(), Value::from(num));
                                     }
                                 }
                                 _ => {
                                     if let Some(raw) = self.elicitation_values.get(&field.key) {
-                                        values.insert(
-                                            field.key.clone(),
-                                            Value::String(raw.clone()),
-                                        );
+                                        values
+                                            .insert(field.key.clone(), Value::String(raw.clone()));
                                     }
                                 }
                             }
@@ -2123,9 +2528,9 @@ impl PresenterApp {
 }
 
 fn apply_tool_update(chat: &mut [ChatItem], delta: ToolCallUpdateView) {
-    if let Some(ChatItem::Tool(call)) = chat.iter_mut().rev().find(|item| {
-        matches!(item, ChatItem::Tool(call) if call.tool_call_id == delta.tool_call_id)
-    }) {
+    if let Some(ChatItem::Tool(call)) = chat.iter_mut().rev().find(
+        |item| matches!(item, ChatItem::Tool(call) if call.tool_call_id == delta.tool_call_id),
+    ) {
         if let Some(title) = delta.title {
             call.title = title;
         }
@@ -2187,7 +2592,9 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
 fn parse_pages_range(line: &str) -> Option<(u32, u32)> {
     let idx = line.find("pages ")?;
     let after = line[idx + "pages ".len()..].trim_start();
-    let token = after.split(|c: char| c.is_whitespace() || c == ',').next()?;
+    let token = after
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()?;
     let range_part = token.split('/').next().unwrap_or(token);
     if let Some((start_s, end_s)) = range_part.split_once('-') {
         let start = start_s.trim().parse::<u32>().ok()?;
@@ -2224,10 +2631,7 @@ fn parse_numbered_item_prefix(line: &str) -> Option<(usize, &str)> {
 
 fn parse_local_doc_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-    {
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return None;
     }
     let cleaned = trimmed.strip_prefix("file://").unwrap_or(trimmed);
@@ -2306,12 +2710,12 @@ fn default_agent_command_from_env(env_val: Option<&str>) -> String {
     if let Some(cmd) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
         return cmd.to_string();
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("sqwakvox-mock-agent");
-            if sibling.exists() {
-                return sibling.display().to_string();
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("sqwakvox-mock-agent");
+        if sibling.exists() {
+            return sibling.display().to_string();
         }
     }
     "sqwakvox-mock-agent".to_string()
@@ -2330,34 +2734,187 @@ pub const BAR_LIGHT: Color32 = Color32::from_rgb(210, 215, 223);
 pub const BAR_TRACK: Color32 = Color32::from_rgb(100, 110, 125);
 const FENCE_COLOR: Color32 = Color32::from_rgb(130, 140, 155);
 
+#[derive(Clone, Copy, Debug)]
+struct ChartPalette {
+    red: Color32,
+    green: Color32,
+    blue: Color32,
+    orange: Color32,
+    yellow: Color32,
+    purple: Color32,
+    brown: Color32,
+    teal: Color32,
+    slate: Color32,
+    light: Color32,
+    track: Color32,
+    fence: Color32,
+}
+
+impl ChartPalette {
+    const DARK: Self = Self {
+        red: BAR_RED,
+        green: BAR_GREEN,
+        blue: BAR_BLUE,
+        orange: BAR_ORANGE,
+        yellow: BAR_YELLOW,
+        purple: BAR_PURPLE,
+        brown: BAR_BROWN,
+        teal: BAR_TEAL,
+        slate: BAR_SLATE,
+        light: BAR_LIGHT,
+        track: BAR_TRACK,
+        fence: FENCE_COLOR,
+    };
+
+    const LIGHT: Self = Self {
+        red: Color32::from_rgb(198, 40, 40),
+        green: Color32::from_rgb(46, 125, 50),
+        blue: Color32::from_rgb(2, 119, 189),
+        orange: Color32::from_rgb(230, 81, 0),
+        yellow: Color32::from_rgb(183, 121, 0),
+        purple: Color32::from_rgb(123, 31, 162),
+        brown: Color32::from_rgb(109, 76, 65),
+        teal: Color32::from_rgb(0, 131, 143),
+        slate: Color32::from_rgb(84, 96, 110),
+        light: Color32::from_rgb(144, 154, 168),
+        track: Color32::from_rgb(176, 184, 196),
+        fence: Color32::from_rgb(110, 120, 135),
+    };
+
+    fn for_dark_mode(dark_mode: bool) -> Self {
+        if dark_mode { Self::DARK } else { Self::LIGHT }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarPolarity {
     Negative,
     Positive,
 }
 
-/// Add the bundled `Hack` font (which covers `U+2500..=U+25FF` Box Drawing,
-/// Block Elements, and Geometric Shapes) as a fallback for `FontFamily::Proportional`
-/// so block/chart glyphs and UI icons like `◧` do not render as `.notdef` (`□`).
+const SYSTEM_SANS_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+];
+
+/// Baseline UI zoom. egui ≥ 0.34 shapes and hints text properly, so the native
+/// scale already renders crisply: 1 pt of text becomes 1 px, and the document
+/// DPI slider maps one-to-one onto page pixels. Raise this (or use egui's
+/// runtime Ctrl +/- zoom) if you want everything larger.
+/// `pixels_per_point = zoom_factor * native_pixels_per_point`; Ctrl+0 resets to
+/// native scale at runtime.
+const UI_ZOOM_FACTOR: f32 = 1.0;
+
+/// Render DPI for a page at the current zoom / native scale.
+///
+/// A page is laid out at `logical_dpi` points, so rendering at `logical_dpi`
+/// alone leaves the texture being magnified by
+/// [`egui::Context::pixels_per_point`] once zoomed in; egui's linear filtering
+/// then softens the text. Rendering at the scaled DPI instead puts one texture
+/// pixel on one screen pixel.
+///
+/// Mirrors the `36..=300` clamp inside `DocService::view_page` so callers can
+/// recover the DPI that was actually used.
+fn effective_render_dpi(logical_dpi: u32, pixels_per_point: f32) -> u32 {
+    let scaled = logical_dpi as f32 * pixels_per_point;
+    (scaled.round() as u32).clamp(36, 300)
+}
+
+/// Size, in points, that a page texture should be drawn at: the page keeps the
+/// layout size it has at 1.0 zoom while the texture fills every screen pixel.
+fn page_display_size(
+    texture_size: egui::Vec2,
+    logical_dpi: u32,
+    pixels_per_point: f32,
+) -> egui::Vec2 {
+    let rendered = effective_render_dpi(logical_dpi, pixels_per_point) as f32;
+    texture_size * (logical_dpi as f32 / rendered)
+}
+
+fn crisp_hinting_target() -> egui::epaint::text::HintingTarget {
+    use egui::epaint::text::{HintingTarget, SmoothHinting};
+    HintingTarget::Smooth(SmoothHinting {
+        light: false,
+        // Disable symmetric rendering and linear-metrics preservation so
+        // TrueType/auto-hinter snaps stems to the pixel grid on 1x displays.
+        symmetric_rendering: false,
+        preserve_linear_metrics: false,
+    })
+}
+
+/// Prefer a regular-weight system sans-serif font over `egui`'s thin default
+/// `Ubuntu-Light` (which renders small text thin and washed out), add the
+/// bundled `Hack` font as a fallback for `U+2500..=U+25FF` Box Drawing /
+/// Block Elements / Geometric Shapes, and use integer text sizes for crisp 1x
+/// rasterization.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    install_system_sans_font(&mut fonts, SYSTEM_SANS_CANDIDATES);
     ensure_proportional_hack_fallback(&mut fonts);
+    let hinting_target = crisp_hinting_target();
+    for name in ["Hack", "Ubuntu-Light"] {
+        if let Some(data) = fonts.font_data.get_mut(name) {
+            std::sync::Arc::make_mut(data).tweak.hinting_target = hinting_target;
+        }
+    }
     ctx.set_fonts(fonts);
+    ctx.set_zoom_factor(UI_ZOOM_FACTOR);
+
+    ctx.global_style_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    });
+}
+
+fn install_system_sans_font<'a>(
+    fonts: &mut egui::FontDefinitions,
+    candidates: &[&'a str],
+) -> Option<&'a str> {
+    let (path, bytes) = candidates.iter().find_map(|&candidate| {
+        let bytes = std::fs::read(candidate).ok()?;
+        (!bytes.is_empty()).then_some((candidate, bytes))
+    })?;
+
+    let tweak = egui::FontTweak {
+        hinting_target: crisp_hinting_target(),
+        ..Default::default()
+    };
+    fonts.font_data.insert(
+        "SystemSans".to_string(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes).tweak(tweak)),
+    );
+    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional)
+        && !proportional.iter().any(|name| name == "SystemSans")
+    {
+        proportional.insert(0, "SystemSans".to_string());
+    }
+    tracing::debug!(font_path = path, "Loaded system proportional font");
+    Some(path)
 }
 
 fn ensure_proportional_hack_fallback(fonts: &mut egui::FontDefinitions) {
-    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        if !proportional.iter().any(|name| name == "Hack") {
-            let insert_idx = proportional
-                .iter()
-                .position(|name| name == "Ubuntu-Light")
-                .map_or(0, |idx| idx + 1);
-            proportional.insert(insert_idx, "Hack".to_string());
-        }
+    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional)
+        && !proportional.iter().any(|name| name == "Hack")
+    {
+        let insert_idx = proportional
+            .iter()
+            .position(|name| name == "Ubuntu-Light")
+            .map_or(0, |idx| idx + 1);
+        proportional.insert(insert_idx, "Hack".to_string());
     }
 }
 
-fn render_chat_text(ui: &mut egui::Ui, text: &str, small: bool) {
+fn render_chat_text(ui: &mut egui::Ui, text: &str, small: bool, dark_mode: bool) {
     let default_color = ui.visuals().text_color();
     let prop_font = if small {
         egui::TextStyle::Small.resolve(ui.style())
@@ -2369,15 +2926,34 @@ fn render_chat_text(ui: &mut egui::Ui, text: &str, small: bool) {
     } else {
         egui::TextStyle::Monospace.resolve(ui.style())
     };
-    let job = build_chat_layout_job_with_fonts(text, default_color, prop_font, mono_font);
+    let palette = ChartPalette::for_dark_mode(dark_mode);
+    let job =
+        build_chat_layout_job_with_palette(text, default_color, prop_font, mono_font, palette);
     ui.label(job);
 }
 
+#[cfg(test)]
 fn build_chat_layout_job_with_fonts(
     text: &str,
     default_color: Color32,
     prop_font: egui::FontId,
     mono_font: egui::FontId,
+) -> egui::text::LayoutJob {
+    build_chat_layout_job_with_palette(
+        text,
+        default_color,
+        prop_font,
+        mono_font,
+        ChartPalette::DARK,
+    )
+}
+
+fn build_chat_layout_job_with_palette(
+    text: &str,
+    default_color: Color32,
+    prop_font: egui::FontId,
+    mono_font: egui::FontId,
+    palette: ChartPalette,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let raw_lines: Vec<&str> = text.split('\n').collect();
@@ -2441,7 +3017,7 @@ fn build_chat_layout_job_with_fonts(
                     &mut buffer,
                     &mut current_format,
                     line_font,
-                    FENCE_COLOR,
+                    palette.fence,
                     ch,
                 );
             }
@@ -2452,6 +3028,7 @@ fn build_chat_layout_job_with_fonts(
                 clean,
                 in_code_block,
                 default_color,
+                palette,
                 line_font,
                 &mut |ch, color| {
                     push_char(
@@ -2487,16 +3064,17 @@ fn append_styled_line<F>(
     clean_line: &str,
     in_code_block: bool,
     default_color: Color32,
+    palette: ChartPalette,
     _font_id: &egui::FontId,
     emit: &mut F,
 ) where
     F: FnMut(char, Color32),
 {
-    let parsed = parse_ansi_chars(raw_line);
+    let parsed = parse_ansi_chars(raw_line, palette);
     let chars: Vec<char> = parsed.iter().map(|(ch, _)| *ch).collect();
     let has_primary_filled = chars.iter().copied().any(is_primary_filled_bar_char);
-    let promote_hollow = !has_primary_filled
-        && should_promote_hollow_squares(&chars, clean_line, in_code_block);
+    let promote_hollow =
+        !has_primary_filled && should_promote_hollow_squares(&chars, clean_line, in_code_block);
     let line_polarity = detect_line_number_polarity(clean_line);
     let is_markdown_table_row = clean_line.trim_start().starts_with('|');
 
@@ -2504,7 +3082,7 @@ fn append_styled_line<F>(
     while i < chars.len() {
         let (ch, ansi_color) = parsed[i];
 
-        if let Some((replacement, sym_color)) = explicit_colored_symbol(ch) {
+        if let Some((replacement, sym_color)) = explicit_colored_symbol(ch, palette) {
             emit(replacement, ansi_color.unwrap_or(sym_color));
             i += 1;
             continue;
@@ -2513,7 +3091,7 @@ fn append_styled_line<F>(
         if is_bar_run_char(ch, has_primary_filled, promote_hollow) {
             let run_start = i;
             while i < chars.len()
-                && explicit_colored_symbol(chars[i]).is_none()
+                && explicit_colored_symbol(chars[i], palette).is_none()
                 && is_bar_run_char(chars[i], has_primary_filled, promote_hollow)
             {
                 i += 1;
@@ -2524,10 +3102,10 @@ fn append_styled_line<F>(
             if is_sparkline_run(run_slice) {
                 for &(run_ch, run_ansi) in &parsed[run_start..run_end] {
                     let spark_color = match run_ch {
-                        '▁' | '▂' => BAR_BLUE,
-                        '▃' | '▄' | '▅' => BAR_TEAL,
-                        '▆' | '▇' | '█' => BAR_GREEN,
-                        _ => BAR_BLUE,
+                        '▁' | '▂' => palette.blue,
+                        '▃' | '▄' | '▅' => palette.teal,
+                        '▆' | '▇' | '█' => palette.green,
+                        _ => palette.blue,
                     };
                     emit(run_ch, run_ansi.unwrap_or(spark_color));
                 }
@@ -2539,7 +3117,7 @@ fn append_styled_line<F>(
                 && (!is_markdown_table_row
                     || chars.get(run_end + 1).is_some_and(|&next| {
                         is_bar_run_char(next, has_primary_filled, promote_hollow)
-                            || explicit_colored_symbol(next).is_some()
+                            || explicit_colored_symbol(next, palette).is_some()
                     })
                     || line_polarity == Some(BarPolarity::Negative));
 
@@ -2551,21 +3129,21 @@ fn append_styled_line<F>(
                     || line_polarity == Some(BarPolarity::Positive));
 
             let run_color = if touch_left_of_axis {
-                BAR_RED
+                palette.red
             } else if touch_right_of_axis {
-                BAR_GREEN
+                palette.green
             } else {
                 match line_polarity {
-                    Some(BarPolarity::Negative) => BAR_RED,
-                    Some(BarPolarity::Positive) => BAR_GREEN,
-                    None => BAR_BLUE,
+                    Some(BarPolarity::Negative) => palette.red,
+                    Some(BarPolarity::Positive) => palette.green,
+                    None => palette.blue,
                 }
             };
 
             for &(run_ch, run_ansi) in &parsed[run_start..run_end] {
                 if is_hollow_or_shade_track(run_ch) {
                     if has_primary_filled {
-                        emit(run_ch, run_ansi.unwrap_or(BAR_TRACK));
+                        emit(run_ch, run_ansi.unwrap_or(palette.track));
                     } else if is_hollow_square(run_ch) && promote_hollow {
                         emit('█', run_ansi.unwrap_or(run_color));
                     } else {
@@ -2583,31 +3161,31 @@ fn append_styled_line<F>(
     }
 }
 
-fn explicit_colored_symbol(ch: char) -> Option<(char, Color32)> {
+fn explicit_colored_symbol(ch: char, palette: ChartPalette) -> Option<(char, Color32)> {
     match ch {
         // Colored emoji squares (U+1F7E5..U+1F7EB, U+2B1B, U+2B1C)
-        '🟥' => Some(('█', BAR_RED)),
-        '🟧' => Some(('█', BAR_ORANGE)),
-        '🟨' => Some(('█', BAR_YELLOW)),
-        '🟩' => Some(('█', BAR_GREEN)),
-        '🟦' => Some(('█', BAR_BLUE)),
-        '🟪' => Some(('█', BAR_PURPLE)),
-        '🟫' => Some(('█', BAR_BROWN)),
-        '⬛' => Some(('█', BAR_SLATE)),
-        '⬜' => Some(('█', BAR_LIGHT)),
+        '🟥' => Some(('█', palette.red)),
+        '🟧' => Some(('█', palette.orange)),
+        '🟨' => Some(('█', palette.yellow)),
+        '🟩' => Some(('█', palette.green)),
+        '🟦' => Some(('█', palette.blue)),
+        '🟪' => Some(('█', palette.purple)),
+        '🟫' => Some(('█', palette.brown)),
+        '⬛' => Some(('█', palette.slate)),
+        '⬜' => Some(('█', palette.light)),
         // Colored emoji circles (U+1F534, U+1F535, U+1F7E0..U+1F7E4, U+26AA, U+26AB)
-        '🔴' => Some(('●', BAR_RED)),
-        '🟠' => Some(('●', BAR_ORANGE)),
-        '🟡' => Some(('●', BAR_YELLOW)),
-        '🟢' => Some(('●', BAR_GREEN)),
-        '🔵' => Some(('●', BAR_BLUE)),
-        '🟣' => Some(('●', BAR_PURPLE)),
-        '🟤' => Some(('●', BAR_BROWN)),
-        '⚫' => Some(('●', BAR_SLATE)),
-        '⚪' => Some(('●', BAR_LIGHT)),
+        '🔴' => Some(('●', palette.red)),
+        '🟠' => Some(('●', palette.orange)),
+        '🟡' => Some(('●', palette.yellow)),
+        '🟢' => Some(('●', palette.green)),
+        '🔵' => Some(('●', palette.blue)),
+        '🟣' => Some(('●', palette.purple)),
+        '🟤' => Some(('●', palette.brown)),
+        '⚫' => Some(('●', palette.slate)),
+        '⚪' => Some(('●', palette.light)),
         // Check / cross symbols missing from bundled fonts
-        '✓' => Some(('✔', BAR_GREEN)),
-        '✗' | '✘' => Some(('✖', BAR_RED)),
+        '✓' => Some(('✔', palette.green)),
+        '✗' | '✘' => Some(('✖', palette.red)),
         _ => None,
     }
 }
@@ -2615,25 +3193,8 @@ fn explicit_colored_symbol(ch: char) -> Option<(char, Color32)> {
 fn is_primary_filled_bar_char(ch: char) -> bool {
     matches!(
         ch,
-        '█'
-            | '▉'
-            | '▊'
-            | '▋'
-            | '▌'
-            | '▍'
-            | '▎'
-            | '▏'
-            | '▐'
-            | '▀'
-            | '▁'..='▇'
-            | '▓'
-            | '■'
-            | '▪'
-            | '▬'
-            | '▰'
-            | '▮'
-            | '◼'
-            | '◾'
+        '█' | '▉' | '▊' | '▋' | '▌' | '▍' | '▎' | '▏' | '▐' | '▀' | '▁'
+            ..='▇' | '▓' | '■' | '▪' | '▬' | '▰' | '▮' | '◼' | '◾'
     )
 }
 
@@ -2652,7 +3213,11 @@ fn is_bar_run_char(ch: char, has_primary_filled: bool, promote_hollow: bool) -> 
 }
 
 fn should_promote_hollow_squares(chars: &[char], clean_line: &str, in_code_block: bool) -> bool {
-    let hollow_count = chars.iter().copied().filter(|&c| is_hollow_square(c)).count();
+    let hollow_count = chars
+        .iter()
+        .copied()
+        .filter(|&c| is_hollow_square(c))
+        .count();
     if hollow_count == 0 {
         return false;
     }
@@ -2672,11 +3237,11 @@ fn should_promote_hollow_squares(chars: &[char], clean_line: &str, in_code_block
         }
     }
     let trimmed = clean_line.trim_start();
-    let is_leading_checkbox = trimmed.starts_with(|c| is_hollow_square(c))
+    let is_leading_checkbox = trimmed.starts_with(is_hollow_square)
         || trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
-            .is_some_and(|rest| rest.starts_with(|c| is_hollow_square(c)));
+            .is_some_and(|rest| rest.starts_with(is_hollow_square));
     !is_leading_checkbox && (clean_line.contains('%') || in_code_block)
 }
 
@@ -2703,11 +3268,8 @@ fn detect_line_number_polarity(line: &str) -> Option<BarPolarity> {
     for i in 0..chars.len() {
         let ch = chars[i];
         if matches!(ch, '-' | '−' | '+') {
-            let valid_boundary = i == 0
-                || matches!(
-                    chars[i - 1],
-                    ' ' | '\t' | '(' | '[' | '|' | '│' | ':' | '='
-                );
+            let valid_boundary =
+                i == 0 || matches!(chars[i - 1], ' ' | '\t' | '(' | '[' | '|' | '│' | ':' | '=');
             if !valid_boundary {
                 continue;
             }
@@ -2742,9 +3304,12 @@ fn is_divider_line(line: &str) -> bool {
         .filter(|&c| matches!(c, '-' | '=' | '─' | '═'))
         .count();
     dash_count >= 4
-        && trimmed
-            .chars()
-            .all(|c| matches!(c, '-' | '=' | '─' | '═' | '+' | '|' | '│' | '┼' | '╬' | ':' | ' '))
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '-' | '=' | '─' | '═' | '+' | '|' | '│' | '┼' | '╬' | ':' | ' '
+            )
+        })
 }
 
 fn is_chart_or_table_line(line: &str) -> bool {
@@ -2755,7 +3320,7 @@ fn is_chart_or_table_line(line: &str) -> bool {
         matches!(c, '\u{2500}'..='\u{259F}')
             || is_primary_filled_bar_char(c)
             || is_hollow_square(c)
-            || explicit_colored_symbol(c).is_some()
+            || explicit_colored_symbol(c, ChartPalette::DARK).is_some()
     }) {
         return true;
     }
@@ -2765,10 +3330,13 @@ fn is_chart_or_table_line(line: &str) -> bool {
 }
 
 fn strip_ansi(input: &str) -> String {
-    parse_ansi_chars(input).into_iter().map(|(c, _)| c).collect()
+    parse_ansi_chars(input, ChartPalette::DARK)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect()
 }
 
-fn parse_ansi_chars(input: &str) -> Vec<(char, Option<Color32>)> {
+fn parse_ansi_chars(input: &str, palette: ChartPalette) -> Vec<(char, Option<Color32>)> {
     let mut out = Vec::with_capacity(input.len());
     let mut active_color: Option<Color32> = None;
     let mut chars = input.chars().peekable();
@@ -2787,7 +3355,7 @@ fn parse_ansi_chars(input: &str) -> Vec<(char, Option<Color32>)> {
                 params.push(c);
             }
             if final_byte == Some('m') {
-                apply_sgr_params(&params, &mut active_color);
+                apply_sgr_params(&params, &mut active_color, palette);
             }
             continue;
         }
@@ -2799,7 +3367,7 @@ fn parse_ansi_chars(input: &str) -> Vec<(char, Option<Color32>)> {
     out
 }
 
-fn apply_sgr_params(params: &str, active_color: &mut Option<Color32>) {
+fn apply_sgr_params(params: &str, active_color: &mut Option<Color32>, palette: ChartPalette) {
     if params.is_empty() {
         *active_color = None;
         return;
@@ -2812,14 +3380,14 @@ fn apply_sgr_params(params: &str, active_color: &mut Option<Color32>) {
     while i < nums.len() {
         match nums[i] {
             0 | 39 => *active_color = None,
-            31 | 91 => *active_color = Some(BAR_RED),
-            32 | 92 => *active_color = Some(BAR_GREEN),
-            33 | 93 => *active_color = Some(BAR_YELLOW),
-            34 | 94 => *active_color = Some(BAR_BLUE),
-            35 | 95 => *active_color = Some(BAR_PURPLE),
-            36 | 96 => *active_color = Some(BAR_TEAL),
-            37 | 97 => *active_color = Some(BAR_LIGHT),
-            90 => *active_color = Some(BAR_SLATE),
+            31 | 91 => *active_color = Some(palette.red),
+            32 | 92 => *active_color = Some(palette.green),
+            33 | 93 => *active_color = Some(palette.yellow),
+            34 | 94 => *active_color = Some(palette.blue),
+            35 | 95 => *active_color = Some(palette.purple),
+            36 | 96 => *active_color = Some(palette.teal),
+            37 | 97 => *active_color = Some(palette.light),
+            90 => *active_color = Some(palette.slate),
             38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
                 *active_color = Some(Color32::from_rgb(
                     nums[i + 2] as u8,
@@ -2842,20 +3410,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use eframe::egui::{self, Color32, FontFamily, FontId};
-    use sqwakvox_acp::{AcpEvent, RectView, UiUpdate};
+    use sqwakvox_acp::{
+        AcpEvent, ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionView, ContextScope,
+        RectView, UiUpdate,
+    };
 
     use super::{
-        AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChatItem, PresenterApp, SyncKind,
-        build_chat_layout_job_with_fonts, default_agent_command_from_env,
-        ensure_proportional_hack_fallback, format_open_command, parse_active_docs_range,
+        AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChartPalette, ChatItem,
+        PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode,
+        build_chat_layout_job_with_fonts, build_chat_layout_job_with_palette,
+        default_agent_command_from_env, effective_render_dpi, ensure_proportional_hack_fallback,
+        format_open_command, install_system_sans_font, page_display_size, parse_active_docs_range,
         parse_agent_docs_list, redact_key_command,
     };
 
     fn temp_doc(name: &str, body: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "sqwakvox-gui-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("sqwakvox-gui-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         if let Some(parent) = path.parent() {
@@ -2908,7 +3478,10 @@ mod tests {
     fn parse_active_docs_range_extracts_active_window() {
         let sample = "Activated already-loaded document `fs023-sample-financial-statements.pdf`.### Open Documents\n\n1. **(active)** `fs023-sample-financial-statements.pdf` — domain: `[Presenter`, 7 table(s), 9604 chars, pages 1-7/7\n   `/home2/app2/sqwakvox/samples/fs023-sample-financial-statements.pdf`";
         assert_eq!(parse_active_docs_range(sample), Some((1, 7)));
-        assert_eq!(parse_active_docs_range("1. **(active)** `a.pdf` — pages 5/10"), Some((5, 5)));
+        assert_eq!(
+            parse_active_docs_range("1. **(active)** `a.pdf` — pages 5/10"),
+            Some((5, 5))
+        );
         assert_eq!(parse_active_docs_range("No active docs"), None);
     }
 
@@ -2940,6 +3513,29 @@ mod tests {
     }
 
     #[test]
+    fn system_sans_font_is_inserted_first_when_found_and_skips_missing_paths() {
+        let mut missing_fonts = egui::FontDefinitions::default();
+        assert_eq!(
+            install_system_sans_font(&mut missing_fonts, &["/nonexistent/font.ttf"]),
+            None
+        );
+        assert!(!missing_fonts.font_data.contains_key("SystemSans"));
+
+        let mut fonts = egui::FontDefinitions::default();
+        let loaded = install_system_sans_font(&mut fonts, SYSTEM_SANS_CANDIDATES);
+        ensure_proportional_hack_fallback(&mut fonts);
+        if loaded.is_some() {
+            assert!(fonts.font_data.contains_key("SystemSans"));
+            let proportional = fonts
+                .families
+                .get(&FontFamily::Proportional)
+                .expect("proportional family");
+            assert_eq!(proportional.first().map(String::as_str), Some("SystemSans"));
+            assert!(proportional.iter().any(|name| name == "Hack"));
+        }
+    }
+
+    #[test]
     fn bar_chart_colors_diverging_unicode_and_hollow_square_bars() {
         let chart = "\
 ### **2. Bar Chart (% Change of Key Operating Items & Totals)**
@@ -2956,12 +3552,8 @@ Employee provisions (Non-Current) +12.00%   |████████
         let default_color = Color32::WHITE;
         let prop_font = FontId::proportional(14.0);
         let mono_font = FontId::monospace(14.0);
-        let job = build_chat_layout_job_with_fonts(
-            chart,
-            default_color,
-            prop_font,
-            mono_font.clone(),
-        );
+        let job =
+            build_chat_layout_job_with_fonts(chart, default_color, prop_font, mono_font.clone());
 
         let colored_spans: Vec<(&str, Color32, FontFamily)> = job
             .sections
@@ -2969,7 +3561,7 @@ Employee provisions (Non-Current) +12.00%   |████████
             .filter(|s| s.format.color == BAR_RED || s.format.color == BAR_GREEN)
             .map(|s| {
                 (
-                    &job.text[s.byte_range.clone()],
+                    &job.text[s.byte_range.start.0..s.byte_range.end.0],
                     s.format.color,
                     s.format.font_id.family.clone(),
                 )
@@ -3001,7 +3593,12 @@ Employee provisions (Non-Current) +12.00%   |████████
             .sections
             .iter()
             .filter(|s| s.format.color != Color32::WHITE)
-            .map(|s| (&job.text[s.byte_range.clone()], s.format.color))
+            .map(|s| {
+                (
+                    &job.text[s.byte_range.start.0..s.byte_range.end.0],
+                    s.format.color,
+                )
+            })
             .collect();
 
         assert_eq!(
@@ -3064,7 +3661,10 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         let mut app = PresenterApp::new_disconnected(Vec::new());
         app.load_document(path_a.clone());
         drain_doc_events_until(&mut app, |a| {
-            a.open_docs.len() == 1 && a.active_doc().and_then(|d| d.rendered_page.as_ref()).is_some()
+            a.open_docs.len() == 1
+                && a.active_doc()
+                    .and_then(|d| d.rendered_page.as_ref())
+                    .is_some()
         });
         let doc_a_id = app.active_doc_id.clone().unwrap();
         app.navigate_to_page(&doc_a_id, 2, true);
@@ -3077,7 +3677,10 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         // Loading a second document appends it rather than replacing doc A.
         app.load_document(path_b.clone());
         drain_doc_events_until(&mut app, |a| {
-            a.open_docs.len() == 2 && a.active_doc().and_then(|d| d.rendered_page.as_ref()).is_some()
+            a.open_docs.len() == 2
+                && a.active_doc()
+                    .and_then(|d| d.rendered_page.as_ref())
+                    .is_some()
         });
         let doc_b_id = app.active_doc_id.clone().unwrap();
         assert_ne!(doc_a_id, doc_b_id);
@@ -3120,8 +3723,9 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
             path_a.display(),
             path_b.display()
         );
-        app.turn_chat_start = app.chat.len();
-        app.chat.push(ChatItem::Agent(reply));
+        app.active_turn_doc_id = Some(doc_a_id.clone());
+        app.turn_chat_start = app.turn_chat().len();
+        app.turn_chat_mut().push(ChatItem::Agent(reply));
         app.handle_acp_event(AcpEvent::PromptFinished {
             session_id: "s1".to_string(),
             stop_reason: "end_turn".to_string(),
@@ -3130,8 +3734,14 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         drain_doc_events_until(&mut app, |a| a.open_docs.len() == 2);
         let doc_b_id = app.find_doc_by_path(&path_b).expect("doc B auto-loaded");
         assert_eq!(app.active_doc_id.as_ref(), Some(&doc_b_id));
-        assert_eq!(app.doc_by_id(&doc_a_id).unwrap().loaded_page_range, Some((1, 2)));
-        assert_eq!(app.doc_by_id(&doc_b_id).unwrap().loaded_page_range, Some((2, 3)));
+        assert_eq!(
+            app.doc_by_id(&doc_a_id).unwrap().loaded_page_range,
+            Some((1, 2))
+        );
+        assert_eq!(
+            app.doc_by_id(&doc_b_id).unwrap().loaded_page_range,
+            Some((2, 3))
+        );
         assert_eq!(app.doc_by_id(&doc_b_id).unwrap().current_page, 2);
         // Auto-loaded from agent should NOT echo /open back.
         assert!(app.pending_sync_opens.is_empty());
@@ -3144,8 +3754,9 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
             path_a.display(),
             path_b.display()
         );
-        app.turn_chat_start = app.chat.len();
-        app.chat.push(ChatItem::Agent(switch_reply));
+        app.active_turn_doc_id = Some(doc_b_id.clone());
+        app.turn_chat_start = app.turn_chat().len();
+        app.turn_chat_mut().push(ChatItem::Agent(switch_reply));
         app.handle_acp_event(AcpEvent::PromptFinished {
             session_id: "s1".to_string(),
             stop_reason: "end_turn".to_string(),
@@ -3159,8 +3770,9 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
             path_a.display()
         );
         app.active_sync_kind = Some(SyncKind::UserClose);
-        app.turn_chat_start = app.chat.len();
-        app.chat.push(ChatItem::Agent(close_reply));
+        app.active_turn_doc_id = Some(doc_a_id.clone());
+        app.turn_chat_start = app.turn_chat().len();
+        app.turn_chat_mut().push(ChatItem::Agent(close_reply));
         app.handle_acp_event(AcpEvent::PromptFinished {
             session_id: "s1".to_string(),
             stop_reason: "end_turn".to_string(),
@@ -3227,5 +3839,172 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
 
         let _ = fs::remove_file(path_a);
         let _ = fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn chats_are_segregated_per_document_and_route_in_flight_turns_correctly() {
+        let path_a = temp_doc("chat-a.txt", "doc A");
+        let path_b = temp_doc("chat-b.txt", "doc B");
+
+        let mut app = PresenterApp::new_disconnected(vec![path_a.clone(), path_b.clone()]);
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 2);
+        let doc_a_id = app.find_doc_by_path(&path_a).unwrap();
+        let doc_b_id = app.find_doc_by_path(&path_b).unwrap();
+
+        // Start a turn on doc A.
+        app.activate_document(&doc_a_id, false);
+        app.active_turn_doc_id = Some(doc_a_id.clone());
+        app.turn_active = true;
+        app.chat_for_doc_mut(Some(&doc_a_id))
+            .push(ChatItem::User("Question about A".to_string()));
+        app.turn_chat_start = app.turn_chat().len();
+
+        // User switches to doc B mid-turn.
+        app.activate_document(&doc_b_id, false);
+        assert!(app.active_chat().is_empty());
+
+        // Streamed response for doc A must still land in doc A's chat, not doc B's.
+        app.handle_ui_update(UiUpdate::AgentMessage("Answer for A".to_string()));
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            session_id: "s1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        });
+
+        assert!(!app.turn_active);
+        assert!(app.active_turn_doc_id.is_none());
+        assert!(app.doc_by_id(&doc_b_id).unwrap().chat.is_empty());
+        assert_eq!(app.doc_by_id(&doc_a_id).unwrap().chat.len(), 2);
+
+        // Switching back to doc A shows its segregated history.
+        app.activate_document(&doc_a_id, false);
+        assert_eq!(app.active_chat().len(), 2);
+
+        // New Session clears all document chats.
+        app.clear_all_chats();
+        assert!(app.doc_by_id(&doc_a_id).unwrap().chat.is_empty());
+        assert!(app.doc_by_id(&doc_b_id).unwrap().chat.is_empty());
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn prompt_context_defaults_to_active_doc_and_supports_all_open_docs_in_expert_area() {
+        let path_a = temp_doc("swe-a.md", "# A");
+        let path_b = temp_doc("swe-b.md", "# B");
+        let path_c = temp_doc("swe-c.md", "# C");
+
+        let mut app =
+            PresenterApp::new_disconnected(vec![path_a.clone(), path_b.clone(), path_c.clone()]);
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 3);
+        app.config_options.push(ConfigOptionView {
+            id: "domain".to_string(),
+            name: "Domain".to_string(),
+            description: None,
+            category: Some("mode".to_string()),
+            kind: ConfigOptionKindView::Select {
+                current_value: "swe".to_string(),
+                options: vec![ConfigOptionChoiceView {
+                    id: "swe".to_string(),
+                    name: "SWE".to_string(),
+                    description: None,
+                    group: None,
+                }],
+            },
+        });
+
+        let doc_b_id = app.find_doc_by_path(&path_b).unwrap();
+        app.activate_document(&doc_b_id, false);
+
+        // Default is ActiveDocument only.
+        assert_eq!(app.context_scope, ContextScope::ActiveDocument);
+        let default_ctx = app.build_prompt_context(Some(&doc_b_id), false);
+        assert_eq!(default_ctx.scope, ContextScope::ActiveDocument);
+        assert!(default_ctx.documents.is_empty());
+        assert_eq!(default_ctx.doc_id.as_deref(), Some(doc_b_id.as_str()));
+
+        // Switching to AllOpenDocuments includes all 3 docs and the SWE expert area.
+        app.context_scope = ContextScope::AllOpenDocuments;
+        let all_ctx = app.build_prompt_context(Some(&doc_b_id), false);
+        assert_eq!(all_ctx.scope, ContextScope::AllOpenDocuments);
+        assert_eq!(all_ctx.expert_area.as_deref(), Some("SWE"));
+        assert_eq!(all_ctx.documents.len(), 3);
+        assert!(all_ctx.documents[0].active);
+        assert_eq!(all_ctx.documents[0].doc_id, doc_b_id.0);
+
+        // Internal sync prompts still force single-document context.
+        let sync_ctx = app.build_prompt_context(Some(&doc_b_id), true);
+        assert_eq!(sync_ctx.scope, ContextScope::ActiveDocument);
+        assert!(sync_ctx.documents.is_empty());
+
+        let _ = fs::remove_file(path_a);
+        let _ = fs::remove_file(path_b);
+        let _ = fs::remove_file(path_c);
+    }
+
+    #[test]
+    fn themes_provide_light_and_dark_visuals_and_high_contrast_chart_palette() {
+        assert!(ThemeMode::Dark.is_dark());
+        assert!(ThemeMode::HighContrast.is_dark());
+        assert!(!ThemeMode::Light.is_dark());
+        assert!(!ThemeMode::Paper.is_dark());
+
+        assert!(!ThemeMode::Light.visuals().dark_mode);
+        assert!(!ThemeMode::Paper.visuals().dark_mode);
+        assert!(ThemeMode::Dark.visuals().dark_mode);
+        assert!(ThemeMode::HighContrast.visuals().dark_mode);
+        for mode in ThemeMode::ALL {
+            let visuals = mode.visuals();
+            assert!(visuals.text_options.font_hinting);
+            assert!(!visuals.text_options.subpixel_binning);
+        }
+
+        let light_job = build_chat_layout_job_with_palette(
+            "Decrease -10% ██|",
+            Color32::BLACK,
+            FontId::proportional(14.0),
+            FontId::monospace(14.0),
+            ChartPalette::LIGHT,
+        );
+        assert!(
+            light_job
+                .sections
+                .iter()
+                .any(|s| s.format.color == ChartPalette::LIGHT.red)
+        );
+    }
+
+    #[test]
+    fn render_dpi_follows_zoom_so_pages_are_not_upscaled() {
+        // At 1.0 zoom the render DPI is unchanged, so behaviour matches the
+        // pre pixel-density-aware rendering exactly.
+        assert_eq!(effective_render_dpi(120, 1.0), 120);
+
+        // The app zooms by 1.25, so a 120 dpi page has to be rendered at
+        // 150 dpi to put one texture pixel on every screen pixel.
+        assert_eq!(effective_render_dpi(120, 1.25), 150);
+        assert_eq!(effective_render_dpi(240, 1.25), 300);
+    }
+
+    #[test]
+    fn render_dpi_agrees_with_the_document_engine_clamp() {
+        // DocService::view_page clamps to 36..=300. The caller has to apply the
+        // same clamp, otherwise the display size is derived from a DPI that was
+        // never used and the page would be drawn at the wrong size.
+        assert_eq!(effective_render_dpi(240, 2.0), 300);
+        assert_eq!(effective_render_dpi(60, 0.25), 36);
+    }
+
+    #[test]
+    fn page_display_size_keeps_layout_points_and_fills_screen_pixels() {
+        // 1000 texture pixels rendered at 150 dpi are 800 points wide, which
+        // becomes 1000 screen pixels again once the 1.25 zoom is applied.
+        let size = page_display_size(egui::vec2(1000.0, 1400.0), 120, 1.25);
+        assert!((size.x - 800.0).abs() < 0.01, "got {size:?}");
+        assert!((size.x * 1.25 - 1000.0).abs() < 0.01, "got {size:?}");
+
+        // At 1.0 zoom nothing changes: the texture is drawn at its own size.
+        let size = page_display_size(egui::vec2(1000.0, 1400.0), 120, 1.0);
+        assert_eq!(size, egui::vec2(1000.0, 1400.0));
     }
 }
