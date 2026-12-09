@@ -388,14 +388,31 @@ async fn handle_prompt(
     .await;
 
     let doc_summary = match doc_meta.as_ref() {
-        Some(meta) => format!(
-            "Active document `{}` (page {}).",
-            meta.get("path")
+        Some(meta) => {
+            let active_label = meta
+                .get("path")
                 .and_then(Value::as_str)
                 .or_else(|| meta.get("docId").and_then(Value::as_str))
-                .unwrap_or("unknown"),
-            meta.get("page").and_then(Value::as_u64).unwrap_or(1)
-        ),
+                .unwrap_or("unknown");
+            let active_page = meta.get("page").and_then(Value::as_u64).unwrap_or(1);
+            let is_all_open = meta.get("scope").and_then(Value::as_str) == Some("all_open");
+            if is_all_open {
+                let count = meta
+                    .get("documents")
+                    .and_then(Value::as_array)
+                    .map_or(1, Vec::len);
+                let expert = meta
+                    .get("expertArea")
+                    .and_then(Value::as_str)
+                    .map(|area| format!(" in **{area}**"))
+                    .unwrap_or_default();
+                format!(
+                    "Multi-document scope{expert}: **{count} open documents** (active: `{active_label}`, page {active_page})."
+                )
+            } else {
+                format!("Active document `{active_label}` (page {active_page}).")
+            }
+        }
         None => "No document is currently open in the presenter.".to_string(),
     };
 

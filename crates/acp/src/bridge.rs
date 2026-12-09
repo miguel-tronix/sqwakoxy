@@ -909,7 +909,25 @@ fn prompt_blocks(text: &str, context: &PromptContext) -> Vec<ContentBlock> {
         }
         blocks.push(ContentBlock::Text(TextContent::new(text.to_string())));
     }
-    if let Some(path) = &context.doc_path {
+    if context.scope == crate::event::ContextScope::AllOpenDocuments && !context.documents.is_empty() {
+        for doc in &context.documents {
+            let desc = if doc.active {
+                "Active document currently open in the presenter"
+            } else {
+                "Open document included in multi-document context"
+            };
+            blocks.push(ContentBlock::ResourceLink(
+                agent_client_protocol::v1::schema::ResourceLink::new(
+                    doc.doc_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("document"),
+                    format!("file://{}", doc.doc_path.display()),
+                )
+                .description(desc),
+            ));
+        }
+    } else if let Some(path) = &context.doc_path {
         blocks.push(ContentBlock::ResourceLink(
             agent_client_protocol::v1::schema::ResourceLink::new(
                 path.file_name()

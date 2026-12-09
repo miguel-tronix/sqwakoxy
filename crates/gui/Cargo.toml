@@ -7,7 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "accesskit",
+    "default_fonts",
+    "wayland",
+    "x11",
+    "system_fonts",
+] }
 rfd = "0.15"
 serde_json.workspace = true
 sqwakvox-acp.workspace = true

@@ -308,6 +308,24 @@ pub enum AcpEvent {
     Disconnected(String),
 }
 
+/// One document entry included in [`PromptContext`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentContextRef {
+    pub doc_id: String,
+    pub doc_path: PathBuf,
+    pub page: u32,
+    pub page_count: u32,
+    pub active: bool,
+}
+
+/// Scope of document context attached to a prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContextScope {
+    #[default]
+    ActiveDocument,
+    AllOpenDocuments,
+}
+
 /// Document context attached to a prompt.
 #[derive(Clone, Debug, Default)]
 pub struct PromptContext {
@@ -316,6 +334,9 @@ pub struct PromptContext {
     pub page: Option<u32>,
     pub page_count: Option<u32>,
     pub selection: Option<String>,
+    pub scope: ContextScope,
+    pub expert_area: Option<String>,
+    pub documents: Vec<DocumentContextRef>,
 }
 
 impl PromptContext {
@@ -324,15 +345,39 @@ impl PromptContext {
     #[must_use]
     pub fn render_prefix(&self) -> Option<String> {
         let mut lines = Vec::new();
-        if let Some(path) = &self.doc_path {
-            lines.push(format!("Document: {}", path.display()));
-        } else if let Some(doc_id) = &self.doc_id {
-            lines.push(format!("Document: {doc_id}"));
-        }
-        if let Some(page) = self.page {
-            match self.page_count {
-                Some(total) => lines.push(format!("Active page: {page} of {total}")),
-                None => lines.push(format!("Active page: {page}")),
+        if self.scope == ContextScope::AllOpenDocuments && self.documents.len() > 1 {
+            let expert_suffix = self
+                .expert_area
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|area| format!(" (expert area: {area})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "Scope: All {} open documents{expert_suffix}",
+                self.documents.len()
+            ));
+            for (idx, doc) in self.documents.iter().enumerate() {
+                let marker = if doc.active { " [active]" } else { "" };
+                lines.push(format!(
+                    "Document {}{}: {} (page {} of {})",
+                    idx + 1,
+                    marker,
+                    doc.doc_path.display(),
+                    doc.page,
+                    doc.page_count
+                ));
+            }
+        } else {
+            if let Some(path) = &self.doc_path {
+                lines.push(format!("Document: {}", path.display()));
+            } else if let Some(doc_id) = &self.doc_id {
+                lines.push(format!("Document: {doc_id}"));
+            }
+            if let Some(page) = self.page {
+                match self.page_count {
+                    Some(total) => lines.push(format!("Active page: {page} of {total}")),
+                    None => lines.push(format!("Active page: {page}")),
+                }
             }
         }
         if let Some(selection) = &self.selection {
@@ -365,6 +410,28 @@ impl PromptContext {
         }
         if let Some(selection) = &self.selection {
             document.insert("selection".into(), Value::String(selection.clone()));
+        }
+        if self.scope == ContextScope::AllOpenDocuments {
+            document.insert("scope".into(), Value::String("all_open".into()));
+            if let Some(expert) = &self.expert_area {
+                document.insert("expertArea".into(), Value::String(expert.clone()));
+            }
+        }
+        if !self.documents.is_empty() {
+            let docs_json: Vec<Value> = self
+                .documents
+                .iter()
+                .map(|doc| {
+                    serde_json::json!({
+                        "docId": doc.doc_id,
+                        "path": doc.doc_path.display().to_string(),
+                        "page": doc.page,
+                        "pageCount": doc.page_count,
+                        "active": doc.active,
+                    })
+                })
+                .collect();
+            document.insert("documents".into(), Value::Array(docs_json));
         }
         if document.is_empty() {
             return None;
@@ -411,4 +478,83 @@ pub enum AcpCommand {
         decision: ElicitationDecision,
     },
     Shutdown,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{ContextScope, DocumentContextRef, PromptContext};
+
+    #[test]
+    fn prompt_context_defaults_to_active_document_only() {
+        let ctx = PromptContext {
+            doc_id: Some("doc-1".to_string()),
+            doc_path: Some(PathBuf::from("/tmp/a.pdf")),
+            page: Some(3),
+            page_count: Some(10),
+            selection: Some("important clause".to_string()),
+            ..Default::default()
+        };
+
+        let prefix = ctx.render_prefix().expect("prefix");
+        assert!(prefix.contains("Document: /tmp/a.pdf"));
+        assert!(prefix.contains("Active page: 3 of 10"));
+        assert!(prefix.contains("important clause"));
+        assert!(!prefix.contains("Scope: All"));
+
+        let meta = ctx.meta().expect("meta");
+        let doc = meta.get("_document").unwrap().as_object().unwrap();
+        assert_eq!(doc.get("docId").unwrap(), "doc-1");
+        assert!(doc.get("scope").is_none());
+        assert!(doc.get("documents").is_none());
+    }
+
+    #[test]
+    fn prompt_context_all_open_documents_includes_all_docs_and_expert_area() {
+        let ctx = PromptContext {
+            doc_id: Some("doc-2".to_string()),
+            doc_path: Some(PathBuf::from("/tmp/b.md")),
+            page: Some(2),
+            page_count: Some(5),
+            selection: None,
+            scope: ContextScope::AllOpenDocuments,
+            expert_area: Some("SWE".to_string()),
+            documents: vec![
+                DocumentContextRef {
+                    doc_id: "doc-2".to_string(),
+                    doc_path: PathBuf::from("/tmp/b.md"),
+                    page: 2,
+                    page_count: 5,
+                    active: true,
+                },
+                DocumentContextRef {
+                    doc_id: "doc-1".to_string(),
+                    doc_path: PathBuf::from("/tmp/a.md"),
+                    page: 1,
+                    page_count: 4,
+                    active: false,
+                },
+                DocumentContextRef {
+                    doc_id: "doc-3".to_string(),
+                    doc_path: PathBuf::from("/tmp/c.md"),
+                    page: 4,
+                    page_count: 6,
+                    active: false,
+                },
+            ],
+        };
+
+        let prefix = ctx.render_prefix().expect("prefix");
+        assert!(prefix.contains("Scope: All 3 open documents (expert area: SWE)"));
+        assert!(prefix.contains("Document 1 [active]: /tmp/b.md (page 2 of 5)"));
+        assert!(prefix.contains("Document 2: /tmp/a.md (page 1 of 4)"));
+        assert!(prefix.contains("Document 3: /tmp/c.md (page 4 of 6)"));
+
+        let meta = ctx.meta().expect("meta");
+        let doc = meta.get("_document").unwrap().as_object().unwrap();
+        assert_eq!(doc.get("scope").unwrap(), "all_open");
+        assert_eq!(doc.get("expertArea").unwrap(), "SWE");
+        assert_eq!(doc.get("documents").unwrap().as_array().unwrap().len(), 3);
+    }
 }
