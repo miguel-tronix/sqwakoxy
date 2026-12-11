@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use image::ImageFormat;
@@ -541,10 +542,20 @@ pub struct DocEvent {
     pub result: Result<DocResponse, String>,
 }
 
+/// Callback invoked from the document worker thread whenever a [`DocEvent`] is queued.
+pub type DocEventWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Handle used by the GUI to submit document work without blocking rendering.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DocService {
     tx: Sender<DocCommand>,
+    waker: Arc<Mutex<Option<DocEventWaker>>>,
+}
+
+impl fmt::Debug for DocService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocService").finish_non_exhaustive()
+    }
 }
 
 impl DocService {
@@ -554,11 +565,25 @@ impl DocService {
     pub fn spawn() -> (Self, Receiver<DocEvent>) {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let waker: Arc<Mutex<Option<DocEventWaker>>> = Arc::new(Mutex::new(None));
+        let worker_waker = Arc::clone(&waker);
         thread::Builder::new()
             .name("sqwakvox-doc".into())
-            .spawn(move || run_worker(command_rx, event_tx))
+            .spawn(move || run_worker(command_rx, event_tx, worker_waker))
             .expect("spawn document worker");
-        (Self { tx: command_tx }, event_rx)
+        (
+            Self {
+                tx: command_tx,
+                waker,
+            },
+            event_rx,
+        )
+    }
+
+    /// Install a callback (e.g. `egui::Context::request_repaint`) invoked whenever
+    /// the document worker finishes an operation and emits a [`DocEvent`].
+    pub fn set_waker(&self, waker: DocEventWaker) {
+        *self.waker.lock().unwrap() = Some(waker);
     }
 
     fn send(&self, command: DocCommand) {
@@ -633,7 +658,11 @@ pub fn next_request_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn run_worker(commands: Receiver<DocCommand>, events: Sender<DocEvent>) {
+fn run_worker(
+    commands: Receiver<DocCommand>,
+    events: Sender<DocEvent>,
+    waker: Arc<Mutex<Option<DocEventWaker>>>,
+) {
     let mut engine = DocumentEngine::new();
     while let Ok(command) = commands.recv() {
         let event = match command {
@@ -702,6 +731,9 @@ fn run_worker(commands: Receiver<DocCommand>, events: Sender<DocEvent>) {
         };
         if events.send(event).is_err() {
             break;
+        }
+        if let Some(wake) = waker.lock().unwrap().clone() {
+            wake();
         }
     }
 }

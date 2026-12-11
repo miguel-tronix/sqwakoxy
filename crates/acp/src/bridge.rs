@@ -46,12 +46,23 @@ use crate::event::{
 use crate::fs_guard;
 use crate::terminal::TerminalManager;
 
+/// Callback invoked from the bridge thread whenever a new [`AcpEvent`] is queued.
+pub type EventWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Handle used by the GUI to talk to the ACP bridge.
-#[derive(Debug)]
 pub struct AcpClient {
     command_tx: tokio_mpsc::UnboundedSender<AcpCommand>,
     event_rx: Receiver<AcpEvent>,
+    waker: Arc<Mutex<Option<EventWaker>>>,
     join: Option<thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for AcpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpClient")
+            .field("is_alive", &self.is_alive())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AcpClient {
@@ -61,6 +72,8 @@ impl AcpClient {
     pub fn spawn(config: AgentConfig) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, command_rx) = tokio_mpsc::unbounded_channel();
+        let waker: Arc<Mutex<Option<EventWaker>>> = Arc::new(Mutex::new(None));
+        let thread_waker = Arc::clone(&waker);
         let join = thread::Builder::new()
             .name("sqwakvox-acp".into())
             .spawn(move || {
@@ -69,11 +82,16 @@ impl AcpClient {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(run_bridge(config, event_tx, command_rx)),
+                    Ok(runtime) => {
+                        runtime.block_on(run_bridge(config, event_tx, thread_waker, command_rx));
+                    }
                     Err(error) => {
                         let _ = event_tx.send(AcpEvent::Error(format!(
                             "failed to start ACP runtime: {error}"
                         )));
+                        if let Some(wake) = thread_waker.lock().unwrap().clone() {
+                            wake();
+                        }
                     }
                 }
             })
@@ -81,8 +99,15 @@ impl AcpClient {
         Self {
             command_tx,
             event_rx,
+            waker,
             join,
         }
+    }
+
+    /// Install a callback (e.g. `egui::Context::request_repaint`) invoked whenever
+    /// the background bridge thread emits an [`AcpEvent`].
+    pub fn set_waker(&self, waker: EventWaker) {
+        *self.waker.lock().unwrap() = Some(waker);
     }
 
     /// Send a command. Returns `false` if the bridge has stopped.
@@ -128,6 +153,7 @@ impl Drop for AcpClient {
 
 struct Shared {
     events: Sender<AcpEvent>,
+    waker: Arc<Mutex<Option<EventWaker>>>,
     cwd: PathBuf,
     additional: Vec<PathBuf>,
     roots: Vec<PathBuf>,
@@ -140,13 +166,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(events: Sender<AcpEvent>, config: &AgentConfig) -> Self {
+    fn new(
+        events: Sender<AcpEvent>,
+        waker: Arc<Mutex<Option<EventWaker>>>,
+        config: &AgentConfig,
+    ) -> Self {
         let (roots, errors) = fs_guard::root_set(&config.cwd, &config.additional_directories);
         for error in errors {
             let _ = events.send(AcpEvent::Error(error));
         }
         Self {
             events,
+            waker,
             cwd: config.cwd.clone(),
             additional: config.additional_directories.clone(),
             roots,
@@ -161,6 +192,9 @@ impl Shared {
 
     fn emit(&self, event: AcpEvent) {
         let _ = self.events.send(event);
+        if let Some(wake) = self.waker.lock().unwrap().clone() {
+            wake();
+        }
     }
 
     fn next_id(&self) -> u64 {
@@ -183,6 +217,7 @@ impl Shared {
 async fn run_bridge(
     config: AgentConfig,
     events: Sender<AcpEvent>,
+    waker: Arc<Mutex<Option<EventWaker>>>,
     commands: tokio_mpsc::UnboundedReceiver<AcpCommand>,
 ) {
     let agent = match AcpAgent::from_str(&config.command) {
@@ -192,11 +227,14 @@ async fn run_bridge(
                 "cannot launch agent `{}`: {error}",
                 config.command
             )));
+            if let Some(wake) = waker.lock().unwrap().clone() {
+                wake();
+            }
             return;
         }
     };
 
-    let shared = Arc::new(Shared::new(events.clone(), &config));
+    let shared = Arc::new(Shared::new(events.clone(), waker, &config));
 
     let permission_shared = Arc::clone(&shared);
     let read_shared = Arc::clone(&shared);

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
@@ -180,10 +181,20 @@ enum ChatItem {
     },
 }
 
+#[derive(Clone, Debug)]
+struct QueuedPrompt {
+    text: String,
+    display_text: String,
+    target_doc_id: Option<DocId>,
+    force_single_doc: bool,
+    sync_kind: Option<SyncKind>,
+}
+
 pub struct PresenterApp {
     // Document engine
     doc_service: DocService,
     doc_events: Receiver<DocEvent>,
+    doc_waker_installed: bool,
     open_docs: Vec<OpenDocument>,
     active_doc_id: Option<DocId>,
     page_input: String,
@@ -199,6 +210,7 @@ pub struct PresenterApp {
     agent_command: String,
     workspace_cwd: PathBuf,
     acp: Option<AcpClient>,
+    acp_waker_installed: bool,
     acp_status: String,
     session_id: Option<String>,
     modes: Option<ModesView>,
@@ -208,8 +220,10 @@ pub struct PresenterApp {
     plan: Vec<PlanEntryView>,
     subagents: Vec<SubagentView>,
     turn_active: bool,
+    in_flight_turns: usize,
     active_turn_doc_id: Option<DocId>,
     turn_chat_start: usize,
+    queued_prompts: VecDeque<QueuedPrompt>,
     pending_sync_opens: VecDeque<PathBuf>,
     pending_sync_activate: Option<PathBuf>,
     pending_sync_page: Option<(DocId, u32, Option<MoreDirection>)>,
@@ -250,6 +264,7 @@ impl PresenterApp {
         let mut app = Self {
             doc_service,
             doc_events,
+            doc_waker_installed: false,
             open_docs: Vec::new(),
             active_doc_id: None,
             page_input: "1".to_string(),
@@ -262,6 +277,7 @@ impl PresenterApp {
             agent_command: default_agent,
             workspace_cwd: cwd,
             acp: None,
+            acp_waker_installed: false,
             acp_status: "Disconnected".to_string(),
             session_id: None,
             modes: None,
@@ -271,8 +287,10 @@ impl PresenterApp {
             plan: Vec::new(),
             subagents: Vec::new(),
             turn_active: false,
+            in_flight_turns: 0,
             active_turn_doc_id: None,
             turn_chat_start: 0,
+            queued_prompts: VecDeque::new(),
             pending_sync_opens: VecDeque::new(),
             pending_sync_activate: None,
             pending_sync_page: None,
@@ -474,8 +492,11 @@ impl PresenterApp {
         self.plan.clear();
         self.subagents.clear();
         self.turn_active = false;
+        self.in_flight_turns = 0;
         self.active_turn_doc_id = None;
         self.turn_chat_start = 0;
+        self.queued_prompts.clear();
+        self.acp_waker_installed = false;
         self.reset_agent_doc_sync();
         self.pending_permissions.clear();
         self.pending_elicitations.clear();
@@ -723,6 +744,16 @@ impl PresenterApp {
         if self.session_id.is_none() || self.turn_active {
             return;
         }
+        if let Some(queued) = self.queued_prompts.pop_front() {
+            self.dispatch_prompt(
+                queued.text,
+                queued.display_text,
+                queued.target_doc_id,
+                queued.force_single_doc,
+                queued.sync_kind,
+            );
+            return;
+        }
         if let Some(path) = self.pending_sync_opens.front().cloned()
             && self.has_command("open")
         {
@@ -739,8 +770,11 @@ impl PresenterApp {
             {
                 self.pending_sync_page = None;
             }
-            self.active_sync_kind = Some(SyncKind::Open);
-            self.send_internal_sync_prompt(format_open_command(&path), target_doc_id);
+            self.send_internal_sync_prompt(
+                format_open_command(&path),
+                target_doc_id,
+                Some(SyncKind::Open),
+            );
             return;
         }
         if let Some(path) = self.pending_sync_activate.clone()
@@ -756,15 +790,21 @@ impl PresenterApp {
             {
                 self.pending_sync_page = None;
             }
-            self.active_sync_kind = Some(SyncKind::Open);
-            self.send_internal_sync_prompt(format_open_command(&path), target_doc_id);
+            self.send_internal_sync_prompt(
+                format_open_command(&path),
+                target_doc_id,
+                Some(SyncKind::Open),
+            );
             return;
         }
         if self.pending_sync_docs && self.has_command("docs") {
             self.pending_sync_docs = false;
-            self.active_sync_kind = Some(SyncKind::Docs);
             let target_doc_id = self.active_doc_id.clone();
-            self.send_internal_sync_prompt("/docs".to_string(), target_doc_id);
+            self.send_internal_sync_prompt(
+                "/docs".to_string(),
+                target_doc_id,
+                Some(SyncKind::Docs),
+            );
             return;
         }
         if let Some((doc_id, page, direction)) = self.pending_sync_page.clone() {
@@ -783,18 +823,27 @@ impl PresenterApp {
             match direction {
                 Some(MoreDirection::Up) if self.has_command("more") => {
                     self.pending_sync_page = None;
-                    self.active_sync_kind = Some(SyncKind::More);
-                    self.send_internal_sync_prompt("/more up".to_string(), Some(doc_id));
+                    self.send_internal_sync_prompt(
+                        "/more up".to_string(),
+                        Some(doc_id),
+                        Some(SyncKind::More),
+                    );
                 }
                 Some(MoreDirection::Down) if self.has_command("more") => {
                     self.pending_sync_page = None;
-                    self.active_sync_kind = Some(SyncKind::More);
-                    self.send_internal_sync_prompt("/more down".to_string(), Some(doc_id));
+                    self.send_internal_sync_prompt(
+                        "/more down".to_string(),
+                        Some(doc_id),
+                        Some(SyncKind::More),
+                    );
                 }
                 _ if self.has_command("page") => {
                     self.pending_sync_page = None;
-                    self.active_sync_kind = Some(SyncKind::Page);
-                    self.send_internal_sync_prompt(format!("/page {page}"), Some(doc_id));
+                    self.send_internal_sync_prompt(
+                        format!("/page {page}"),
+                        Some(doc_id),
+                        Some(SyncKind::Page),
+                    );
                 }
                 _ => {}
             }
@@ -1073,6 +1122,7 @@ impl PresenterApp {
                 self.pending_sync_docs = true;
             }
             AcpEvent::PromptStarted { .. } => {
+                self.in_flight_turns = self.in_flight_turns.saturating_add(1);
                 self.turn_active = true;
                 let chat_len = self.turn_chat().len();
                 if self.turn_chat_start > chat_len {
@@ -1080,7 +1130,11 @@ impl PresenterApp {
                 }
             }
             AcpEvent::PromptFinished { stop_reason, .. } => {
-                self.turn_active = false;
+                self.in_flight_turns = self.in_flight_turns.saturating_sub(1);
+                self.turn_active = self.in_flight_turns > 0;
+                if self.turn_active {
+                    return;
+                }
                 let sync_kind = self.active_sync_kind.take();
                 let turn_doc_id = self.active_turn_doc_id.clone();
                 let turn_replies: Vec<String> = {
@@ -1171,8 +1225,10 @@ impl PresenterApp {
                 });
             }
             AcpEvent::Disconnected(reason) => {
+                self.in_flight_turns = 0;
                 self.turn_active = false;
                 self.active_turn_doc_id = None;
+                self.queued_prompts.clear();
                 self.acp_status = format!("Disconnected: {reason}");
             }
         }
@@ -1354,23 +1410,32 @@ impl PresenterApp {
             return;
         }
         self.prompt_input.clear();
-        if text == "/close" || text.starts_with("/close ") {
-            self.active_sync_kind = Some(SyncKind::UserClose);
+        let sync_kind = if text == "/close" || text.starts_with("/close ") {
+            Some(SyncKind::UserClose)
         } else if text == "/switch" || text.starts_with("/switch ") || text.starts_with("/open ") {
-            self.active_sync_kind = Some(SyncKind::UserDocCommand);
-        }
-        self.send_prompt_text(text);
+            Some(SyncKind::UserDocCommand)
+        } else {
+            None
+        };
+        let display_text = redact_key_command(&text);
+        let target_doc_id = self.active_doc_id.clone();
+        self.send_prompt_with_display(text, display_text, target_doc_id, false, sync_kind);
     }
 
     fn send_prompt_text(&mut self, text: String) {
         let display_text = redact_key_command(&text);
         let target_doc_id = self.active_doc_id.clone();
-        self.send_prompt_with_display(text, display_text, target_doc_id, false);
+        self.send_prompt_with_display(text, display_text, target_doc_id, false, None);
     }
 
-    fn send_internal_sync_prompt(&mut self, text: String, target_doc_id: Option<DocId>) {
+    fn send_internal_sync_prompt(
+        &mut self,
+        text: String,
+        target_doc_id: Option<DocId>,
+        sync_kind: Option<SyncKind>,
+    ) {
         let display_text = redact_key_command(&text);
-        self.send_prompt_with_display(text, display_text, target_doc_id, true);
+        self.send_prompt_with_display(text, display_text, target_doc_id, true, sync_kind);
     }
 
     fn send_prompt_with_display(
@@ -1379,6 +1444,37 @@ impl PresenterApp {
         display_text: String,
         target_doc_id: Option<DocId>,
         force_single_doc: bool,
+        sync_kind: Option<SyncKind>,
+    ) {
+        if self.acp.is_none() {
+            return;
+        }
+        if self.turn_active || self.session_id.is_none() {
+            self.queued_prompts.push_back(QueuedPrompt {
+                text,
+                display_text,
+                target_doc_id,
+                force_single_doc,
+                sync_kind,
+            });
+            return;
+        }
+        self.dispatch_prompt(
+            text,
+            display_text,
+            target_doc_id,
+            force_single_doc,
+            sync_kind,
+        );
+    }
+
+    fn dispatch_prompt(
+        &mut self,
+        text: String,
+        display_text: String,
+        target_doc_id: Option<DocId>,
+        force_single_doc: bool,
+        sync_kind: Option<SyncKind>,
     ) {
         if self.acp.is_none() {
             return;
@@ -1398,6 +1494,7 @@ impl PresenterApp {
         } else {
             display_text
         };
+        self.active_sync_kind = sync_kind;
         self.active_turn_doc_id = target_doc_id.clone();
         let turn_chat_start = {
             let chat = self.chat_for_doc_mut(target_doc_id.as_ref());
@@ -1472,12 +1569,28 @@ impl eframe::App for PresenterApp {
             self.applied_theme = Some(self.theme);
         }
 
+        if !self.doc_waker_installed {
+            let ctx_clone = ctx.clone();
+            self.doc_service
+                .set_waker(Arc::new(move || ctx_clone.request_repaint()));
+            self.doc_waker_installed = true;
+        }
+        if !self.acp_waker_installed
+            && let Some(client) = &self.acp
+        {
+            let ctx_clone = ctx.clone();
+            client.set_waker(Arc::new(move || ctx_clone.request_repaint()));
+            self.acp_waker_installed = true;
+        }
+
         self.poll_doc_events(ctx);
         self.poll_acp_events();
         self.flush_pending_sync();
 
         if self.turn_active {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            // 8 FPS keeps the activity spinner smooth without burning ~18% of a
+            // dual-core CPU while Docling / PyTorch workers need the cores.
+            ctx.request_repaint_after(std::time::Duration::from_millis(125));
         }
     }
 
@@ -2093,6 +2206,7 @@ impl PresenterApp {
                             self.show_chat_pane = false;
                         }
                         if ui.button("New Session").clicked() {
+                            self.queued_prompts.clear();
                             if self.acp.is_some() {
                                 self.clear_all_chats();
                                 self.plan.clear();
@@ -2107,6 +2221,7 @@ impl PresenterApp {
                             && ui.button("Cancel").clicked()
                             && let Some(client) = &self.acp
                         {
+                            self.queued_prompts.clear();
                             client.send(AcpCommand::Cancel);
                         }
                     });
@@ -2305,6 +2420,13 @@ impl PresenterApp {
                     }
                     if self.turn_active {
                         ui.spinner();
+                        if !self.queued_prompts.is_empty() {
+                            ui.label(
+                                RichText::new(format!("({} queued)", self.queued_prompts.len()))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     }
                 });
             });
@@ -4006,5 +4128,55 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         // At 1.0 zoom nothing changes: the texture is drawn at its own size.
         let size = page_display_size(egui::vec2(1000.0, 1400.0), 120, 1.0);
         assert_eq!(size, egui::vec2(1000.0, 1400.0));
+    }
+
+    #[test]
+    fn overlapping_turns_preserve_active_turn_until_all_in_flight_turns_finish() {
+        let path_a = temp_doc("overlap-a.txt", "page1\u{c}page2");
+        let mut app = PresenterApp::new_disconnected(vec![path_a.clone()]);
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let doc_a_id = app.active_doc_id.clone().unwrap();
+
+        app.active_sync_kind = Some(SyncKind::Open);
+        app.active_turn_doc_id = Some(doc_a_id.clone());
+        app.turn_chat_start = app.turn_chat().len();
+        app.handle_acp_event(AcpEvent::PromptStarted {
+            session_id: "s1".to_string(),
+        });
+        // Simulate a second concurrent PromptStarted arriving before the first finishes.
+        app.handle_acp_event(AcpEvent::PromptStarted {
+            session_id: "s1".to_string(),
+        });
+        assert!(app.turn_active);
+        assert_eq!(app.in_flight_turns, 2);
+
+        // First PromptFinished must not prematurely clear turn_active or active_sync_kind.
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            session_id: "s1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        });
+        assert!(app.turn_active);
+        assert_eq!(app.in_flight_turns, 1);
+        assert_eq!(app.active_sync_kind, Some(SyncKind::Open));
+        assert_eq!(app.active_turn_doc_id.as_ref(), Some(&doc_a_id));
+
+        // Final PromptFinished completes the /open sync and clears turn state.
+        app.turn_chat_mut().push(ChatItem::Agent(
+            "Loaded **(active)** `overlap-a.txt` — pages 1-2/2.".to_string(),
+        ));
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            session_id: "s1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        });
+        assert!(!app.turn_active);
+        assert_eq!(app.in_flight_turns, 0);
+        assert!(app.active_sync_kind.is_none());
+        assert!(app.active_turn_doc_id.is_none());
+        assert_eq!(
+            app.doc_by_id(&doc_a_id).unwrap().loaded_page_range,
+            Some((1, 2))
+        );
+
+        let _ = fs::remove_file(path_a);
     }
 }
