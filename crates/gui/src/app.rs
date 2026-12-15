@@ -511,7 +511,8 @@ impl PresenterApp {
             .add_filter(
                 "Documents",
                 &[
-                    "pdf", "md", "markdown", "txt", "rst", "json", "toml", "yaml",
+                    "pdf", "epub", "html", "htm", "xhtml", "md", "markdown", "txt", "rst", "json",
+                    "toml", "yaml",
                 ],
             )
             .pick_files()
@@ -2154,7 +2155,7 @@ impl PresenterApp {
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
-                        ui.label("Open a PDF, Markdown, or text file to begin.");
+                        ui.label("Open a PDF, EPUB, HTML, Markdown, or text file to begin.");
                     });
                 }
             });

@@ -12,8 +12,8 @@
 //!
 //! PDF rendering and text extraction are delegated to the Poppler command line
 //! tools (`pdfinfo`, `pdftocairo`/`pdftoppm`, `pdftotext`) which are commonly
-//! installed on XFCE desktops. Plain text and Markdown files are handled
-//! natively and paginated by the engine.
+//! installed on XFCE desktops. Plain text, Markdown, HTML, and EPUB files are
+//! handled natively and paginated by the engine.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -35,6 +35,8 @@ const PAGE_CACHE_LIMIT: usize = 24;
 const TEXT_PAGE_TARGET: usize = 3_200;
 /// Maximum number of search hits returned for a single query.
 const SEARCH_HIT_LIMIT: usize = 250;
+/// Target column width when converting HTML/EPUB content to plain text.
+const HTML_TEXT_WIDTH: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -185,6 +187,8 @@ struct Document {
 enum DocKind {
     Pdf,
     Text,
+    Html,
+    Epub,
 }
 
 /// In-process document engine.
@@ -200,7 +204,7 @@ impl DocumentEngine {
         Self::default()
     }
 
-    /// `_doc/load`: load a PDF, text, or Markdown document.
+    /// `_doc/load`: load a PDF, EPUB, HTML, text, or Markdown document.
     pub fn load(&mut self, path: impl AsRef<Path>) -> DocResult<DocInfo> {
         let path = path.as_ref();
         let canonical = path
@@ -218,6 +222,8 @@ impl DocumentEngine {
 
         let kind = match extension.as_str() {
             "pdf" => DocKind::Pdf,
+            "epub" => DocKind::Epub,
+            "html" | "htm" | "xhtml" => DocKind::Html,
             "txt" | "md" | "markdown" | "text" | "log" | "rst" | "toml" | "json" | "yaml"
             | "yml" | "csv" => DocKind::Text,
             other => {
@@ -246,20 +252,18 @@ impl DocumentEngine {
             DocKind::Text => {
                 let body = read_text(&canonical)?;
                 let (text_pages, outline) = paginate_text(&body);
-                let title = text_title(&body).unwrap_or_else(|| {
-                    canonical
-                        .file_stem()
-                        .and_then(|value| value.to_str())
-                        .unwrap_or("document")
-                        .to_string()
-                });
+                let title = text_title(&body).unwrap_or_else(|| file_stem_title(&canonical));
                 let page_count = text_pages.len().max(1) as u32;
                 (title, page_count, outline, text_pages)
             }
+            DocKind::Html => load_html(&canonical)?,
+            DocKind::Epub => load_epub(&canonical)?,
         };
 
         let mime_type = match kind {
             DocKind::Pdf => "application/pdf",
+            DocKind::Epub => "application/epub+zip",
+            DocKind::Html => "text/html",
             DocKind::Text if extension == "md" || extension == "markdown" => "text/markdown",
             DocKind::Text => "text/plain",
         }
@@ -351,7 +355,7 @@ impl DocumentEngine {
                     text,
                 }
             }
-            DocKind::Text => PageRender {
+            DocKind::Text | DocKind::Html | DocKind::Epub => PageRender {
                 doc_id: doc_id.clone(),
                 page,
                 width: 0,
@@ -767,6 +771,124 @@ fn read_text(path: &Path) -> DocResult<String> {
         .map_err(|_| DocError::Unsupported("file is not valid UTF-8 text".to_string()))
 }
 
+fn file_stem_title(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("document")
+        .to_string()
+}
+
+fn html_to_text(raw: &str) -> DocResult<String> {
+    html2text::from_read(raw.as_bytes(), HTML_TEXT_WIDTH)
+        .map_err(|error| DocError::Message(format!("failed to parse HTML: {error}")))
+}
+
+fn html_title(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let start_tag = lower.find("<title")?;
+    let after_open = raw[start_tag..].find('>')? + start_tag + 1;
+    let end_tag = lower[after_open..].find("</title>")? + after_open;
+    let title = raw[after_open..end_tag].trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+fn load_html(path: &Path) -> DocResult<(String, u32, Vec<OutlineItem>, Vec<String>)> {
+    let raw = read_text(path)?;
+    let rendered = html_to_text(&raw)?;
+    let (text_pages, outline) = paginate_text(&rendered);
+    let title = html_title(&raw)
+        .or_else(|| text_title(&rendered))
+        .unwrap_or_else(|| file_stem_title(path));
+    let page_count = text_pages.len().max(1) as u32;
+    Ok((title, page_count, outline, text_pages))
+}
+
+fn load_epub(path: &Path) -> DocResult<(String, u32, Vec<OutlineItem>, Vec<String>)> {
+    let mut epub = epub::doc::EpubDoc::new(path)
+        .map_err(|error| DocError::Message(format!("failed to open EPUB: {error}")))?;
+    let title = epub
+        .get_title()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| file_stem_title(path));
+
+    let num_chapters = epub.get_num_chapters();
+    let mut text_pages = Vec::new();
+    let mut heading_outline = Vec::new();
+    let mut chapter_start_pages = Vec::with_capacity(num_chapters);
+
+    for chapter_idx in 0..num_chapters {
+        let start_page = (text_pages.len() + 1) as u32;
+        chapter_start_pages.push(start_page);
+
+        if !epub.set_current_chapter(chapter_idx) {
+            continue;
+        }
+        let Some((raw_html, _mime)) = epub.get_current_str() else {
+            continue;
+        };
+        let rendered = html_to_text(&raw_html)?;
+        let (pages, mut chapter_outline) = paginate_text(&rendered);
+        let page_offset = start_page - 1;
+        for item in &mut chapter_outline {
+            item.page += page_offset;
+        }
+        heading_outline.extend(chapter_outline);
+        text_pages.extend(pages);
+    }
+
+    if text_pages.is_empty() {
+        text_pages.push(String::new());
+    }
+
+    let mut toc_outline = Vec::new();
+    let toc = epub.toc.clone();
+    collect_epub_outline(&epub, &toc, &chapter_start_pages, 1, &mut toc_outline);
+    let outline = if toc_outline.is_empty() {
+        heading_outline
+    } else {
+        toc_outline
+    };
+
+    let page_count = text_pages.len().max(1) as u32;
+    Ok((title, page_count, outline, text_pages))
+}
+
+fn collect_epub_outline<R: std::io::Read + std::io::Seek>(
+    epub: &epub::doc::EpubDoc<R>,
+    nav_points: &[epub::doc::NavPoint],
+    chapter_start_pages: &[u32],
+    level: u32,
+    out: &mut Vec<OutlineItem>,
+) {
+    for nav in nav_points {
+        let content_str = nav.content.to_string_lossy();
+        let clean_str = content_str.split('#').next().unwrap_or_default();
+        let clean_path = PathBuf::from(clean_str);
+        let page = epub
+            .resource_uri_to_chapter(&clean_path)
+            .and_then(|chapter| chapter_start_pages.get(chapter).copied())
+            .unwrap_or(1);
+
+        let label = nav.label.trim();
+        if !label.is_empty() {
+            out.push(OutlineItem {
+                title: label.to_string(),
+                page,
+                level,
+            });
+        }
+
+        if !nav.children.is_empty() {
+            collect_epub_outline(epub, &nav.children, chapter_start_pages, level + 1, out);
+        }
+    }
+}
+
 fn text_title(body: &str) -> Option<String> {
     body.lines().find_map(|line| {
         let trimmed = line.trim();
@@ -1156,5 +1278,146 @@ mod tests {
 
         let _ = fs::remove_file(path_a);
         let _ = fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn loads_html_document() {
+        let html = r#"<!doctype html>
+<html>
+<head><title>HTML Guide</title></head>
+<body>
+<h1>Overview</h1>
+<p>Welcome to the HTML reader.</p>
+<h2>Details</h2>
+<p>Searchable paragraph content.</p>
+</body>
+</html>"#;
+        let path = temp_text("guide.html", html);
+        let mut engine = DocumentEngine::new();
+        let info = engine.load(&path).unwrap();
+
+        assert_eq!(info.title, "HTML Guide");
+        assert_eq!(info.mime_type, "text/html");
+        assert_eq!(info.page_count, 1);
+        assert!(info.outline.iter().any(|item| item.title == "Overview"));
+        assert!(info.outline.iter().any(|item| item.title == "Details"));
+
+        let page = engine
+            .view_page(&info.doc_id, 1, 96, PageFormat::Png)
+            .unwrap();
+        assert!(page.text.contains("Welcome to the HTML reader."));
+        assert!(page.png.is_none());
+
+        let hits = engine.search(&info.doc_id, "searchable", false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, 1);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn loads_epub_document() {
+        let path = std::env::temp_dir().join(format!(
+            "sqwakvox-doc-test-{}-sample.epub",
+            std::process::id()
+        ));
+        {
+            let file = fs::File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            zip.start_file("mimetype", stored).unwrap();
+            zip.write_all(b"application/epub+zip").unwrap();
+
+            zip.start_file("META-INF/container.xml", deflated).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", deflated).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Rust EPUB Test</dc:title>
+    <dc:identifier id="BookId">urn:uuid:12345</dc:identifier>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/toc.ncx", deflated).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="nav1" playOrder="1">
+      <navLabel><text>Chapter One</text></navLabel>
+      <content src="ch1.xhtml"/>
+    </navPoint>
+    <navPoint id="nav2" playOrder="2">
+      <navLabel><text>Chapter Two</text></navLabel>
+      <content src="ch2.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+            zip.write_all(
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>Alpha opening.</p></body></html>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/ch2.xhtml", deflated).unwrap();
+            zip.write_all(
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter Two</h1><p>Omega conclusion.</p></body></html>"#,
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+
+        let mut engine = DocumentEngine::new();
+        let info = engine.load(&path).unwrap();
+
+        assert_eq!(info.title, "Rust EPUB Test");
+        assert_eq!(info.mime_type, "application/epub+zip");
+        assert_eq!(info.page_count, 2);
+        assert_eq!(info.outline.len(), 2);
+        assert_eq!(info.outline[0].title, "Chapter One");
+        assert_eq!(info.outline[0].page, 1);
+        assert_eq!(info.outline[1].title, "Chapter Two");
+        assert_eq!(info.outline[1].page, 2);
+
+        let text = engine.get_text(&info.doc_id, 1, 2).unwrap();
+        assert!(text[0].text.contains("Alpha opening."));
+        assert!(text[1].text.contains("Omega conclusion."));
+
+        let hits = engine.search(&info.doc_id, "omega", false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, 2);
+
+        let _ = fs::remove_file(path);
     }
 }
