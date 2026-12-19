@@ -10,6 +10,7 @@ license.workspace = true
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "accesskit",
+    "clipboard",
     "default_fonts",
     "wayland",
     "x11",
