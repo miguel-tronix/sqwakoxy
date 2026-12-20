@@ -14,6 +14,10 @@
 //! tools (`pdfinfo`, `pdftocairo`/`pdftoppm`, `pdftotext`) which are commonly
 //! installed on XFCE desktops. Plain text, Markdown, HTML, and EPUB files are
 //! handled natively and paginated by the engine.
+//!
+//! `http://` and `https://` URLs are documents too: [`DocumentEngine::load_url`]
+//! fetches the page, renders it with a headless browser, and keeps the source
+//! URL on [`DocInfo::source_url`] so the presenter can hand it to the agent.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,6 +32,8 @@ use std::thread;
 
 use image::ImageFormat;
 use serde::{Deserialize, Serialize};
+
+pub mod web;
 
 /// Maximum number of rendered pages kept in memory per document.
 const PAGE_CACHE_LIMIT: usize = 24;
@@ -81,6 +87,10 @@ pub struct DocInfo {
     pub page_count: u32,
     pub mime_type: String,
     pub outline: Vec<OutlineItem>,
+    /// Source URL when the document was loaded from the web. `path` then points
+    /// at the cached copy in `~/.cache/sqwakvox/web`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// Result of `_doc/seek`.
@@ -204,16 +214,79 @@ impl DocumentEngine {
         Self::default()
     }
 
-    /// `_doc/load`: load a PDF, EPUB, HTML, text, or Markdown document.
+    /// `_doc/load`: load a PDF, EPUB, HTML, text, Markdown, or web document.
+    ///
+    /// `http://` and `https://` paths are fetched and rendered by
+    /// [`DocumentEngine::load_url`].
     pub fn load(&mut self, path: impl AsRef<Path>) -> DocResult<DocInfo> {
         let path = path.as_ref();
+        if web::is_url(path) {
+            return self.load_url(&path.to_string_lossy());
+        }
         let canonical = path
             .canonicalize()
             .map_err(|_| DocError::NotFound(path.display().to_string()))?;
         if !canonical.is_file() {
             return Err(DocError::NotFound(canonical.display().to_string()));
         }
+        self.load_file(canonical, None)
+    }
 
+    /// Load an `http(s)` URL: fetch the page, render it with a headless browser
+    /// when one is installed, and remember the source URL on [`DocInfo`].
+    ///
+    /// The fetched HTML always stays in the web cache so the connected agent can
+    /// read the same copy the presenter is showing.
+    pub fn load_url(&mut self, raw_url: &str) -> DocResult<DocInfo> {
+        let url = web::normalize_url(raw_url)?;
+        let fetched = web::fetch(&url)?;
+        // Prefer a rendered PDF; fall back to the plain HTML when no browser
+        // is installed, and keep PDFs the server sent as-is.
+        let (document_path, kept_html) = if fetched.is_pdf {
+            (fetched.path.clone(), false)
+        } else {
+            match web::render(&url, &fetched.path) {
+                Some(pdf) => (pdf, false),
+                None => (fetched.path.clone(), true),
+            }
+        };
+        let document_path = document_path
+            .canonicalize()
+            .map_err(|_| DocError::NotFound(document_path.display().to_string()))?;
+
+        let mut info = self.load_file(document_path, Some(url.clone()))?;
+        // The cached file is named after a hash of the URL; prefer the page's
+        // own <title>, and fall back to the host when the page has none.
+        // The fetched HTML survives the browser render, so the title is the
+        // page's even when the canvas shows a rendered PDF.
+        let heading = if fetched.is_pdf {
+            None
+        } else {
+            page_title(&fetched.path)
+        };
+        let title = heading.or_else(|| {
+            (info.title == file_stem_title(&info.path))
+                .then(|| url_host(&url))
+                .flatten()
+        });
+        let mut changed = false;
+        if let Some(title) = title {
+            info.title = title;
+            changed = true;
+        }
+        if kept_html && info.mime_type != "text/html" {
+            info.mime_type = "text/html".to_string();
+            changed = true;
+        }
+        if changed && let Some(doc) = self.docs.get_mut(&info.doc_id) {
+            doc.info.title = info.title.clone();
+            doc.info.mime_type = info.mime_type.clone();
+        }
+        Ok(info)
+    }
+
+    /// Register a document that already lives on disk.
+    fn load_file(&mut self, canonical: PathBuf, source_url: Option<String>) -> DocResult<DocInfo> {
         let extension = canonical
             .extension()
             .and_then(|value| value.to_str())
@@ -276,6 +349,7 @@ impl DocumentEngine {
             page_count,
             mime_type,
             outline,
+            source_url,
         };
 
         self.docs.insert(
@@ -794,6 +868,19 @@ fn html_title(raw: &str) -> Option<String> {
     } else {
         Some(title.split_whitespace().collect::<Vec<_>>().join(" "))
     }
+}
+
+/// `<title>` of a fetched HTML file, when it has one.
+fn page_title(path: &Path) -> Option<String> {
+    let raw = read_text(path).ok()?;
+    html_title(&raw)
+}
+
+/// Host part of an `http(s)` URL, used to name web documents without a title.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!authority.is_empty()).then(|| authority.to_string())
 }
 
 fn load_html(path: &Path) -> DocResult<(String, u32, Vec<OutlineItem>, Vec<String>)> {

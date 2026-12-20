@@ -123,15 +123,26 @@ impl OpenDocument {
     }
 
     fn status_summary(&self) -> String {
-        format!("{} ({} pages)", self.info.title, self.info.page_count)
+        if self.info.source_url.is_some() {
+            format!(
+                "{} (web page, {} pages)",
+                self.info.title, self.info.page_count
+            )
+        } else {
+            format!("{} ({} pages)", self.info.title, self.info.page_count)
+        }
     }
 
     fn hover_summary(&self) -> String {
-        let mut lines = vec![
-            self.info.title.clone(),
-            self.info.path.display().to_string(),
-            format!("Page {} of {}", self.current_page, self.info.page_count),
-        ];
+        let mut lines = vec![self.info.title.clone()];
+        if let Some(url) = &self.info.source_url {
+            lines.push(url.clone());
+        }
+        lines.push(self.info.path.display().to_string());
+        lines.push(format!(
+            "Page {} of {}",
+            self.current_page, self.info.page_count
+        ));
         if let Some((start, end)) = self.loaded_page_range {
             if start == end {
                 lines.push(format!("Agent context: page {start}"));
@@ -205,6 +216,8 @@ pub struct PresenterApp {
     pending_loads: HashMap<u64, PendingLoad>,
     pending_searches: HashMap<u64, DocId>,
     locally_closed_paths: HashSet<PathBuf>,
+    /// Address bar contents: the URL last typed or opened.
+    url_input: String,
 
     // ACP client
     agent_command: String,
@@ -274,6 +287,7 @@ impl PresenterApp {
             pending_loads: HashMap::new(),
             pending_searches: HashMap::new(),
             locally_closed_paths: HashSet::new(),
+            url_input: String::new(),
             agent_command: default_agent,
             workspace_cwd: cwd,
             acp: None,
@@ -345,6 +359,13 @@ impl PresenterApp {
     }
 
     fn find_doc_by_path(&self, path: &Path) -> Option<DocId> {
+        if let Some(url) = doc_url(path) {
+            return self
+                .open_docs
+                .iter()
+                .find(|doc| doc.info.source_url.as_deref() == Some(url))
+                .map(|doc| doc.info.doc_id.clone());
+        }
         let target = canonical_or_raw(path);
         self.open_docs
             .iter()
@@ -395,7 +416,7 @@ impl PresenterApp {
         }
         self.locally_closed_paths.clear();
         self.pending_sync_opens.clear();
-        self.pending_sync_activate = self.active_doc().map(|doc| doc.info.path.clone());
+        self.pending_sync_activate = self.active_doc().map(doc_sync_ref);
         self.pending_sync_page = None;
         self.pending_sync_docs = false;
         self.active_sync_kind = None;
@@ -523,7 +544,32 @@ impl PresenterApp {
         }
     }
 
+    /// Open a web page from the address bar or the command line.
+    ///
+    /// The document worker fetches and renders the page (headless Chromium when
+    /// one is installed), and the URL travels with every prompt from then on,
+    /// so the connected ACP agent always knows which page is on screen.
+    fn load_url(&mut self, raw: &str) {
+        match sqwakvox_doc::web::normalize_url(raw) {
+            Ok(url) => {
+                self.url_input = url.clone();
+                self.load_document(PathBuf::from(url));
+            }
+            Err(error) => self.doc_status = format!("URL error: {error}"),
+        }
+    }
+
     fn load_document(&mut self, path: PathBuf) {
+        // A bare address (`example.com/docs`) from the command line or an agent
+        // reply is a web page, unless a local file of that name exists.
+        if !sqwakvox_doc::web::is_url(&path)
+            && !path.exists()
+            && let Some(raw) = path.to_str()
+            && sqwakvox_doc::web::normalize_url(raw).is_ok()
+        {
+            self.load_url(raw);
+            return;
+        }
         let canon = canonical_or_raw(&path);
         self.locally_closed_paths.remove(&canon);
 
@@ -573,11 +619,12 @@ impl PresenterApp {
     }
 
     fn activate_document(&mut self, doc_id: &DocId, sync_to_agent: bool) {
-        let Some((current_page, doc_path, status_summary, needs_render, loaded_range)) =
+        let Some((current_page, sync_ref, source_url, status_summary, needs_render, loaded_range)) =
             self.doc_by_id(doc_id).map(|doc| {
                 (
                     doc.current_page,
-                    doc.info.path.clone(),
+                    info_sync_ref(&doc.info),
+                    doc.info.source_url.clone(),
                     doc.status_summary(),
                     doc.rendered_page.is_none(),
                     doc.loaded_page_range,
@@ -591,13 +638,17 @@ impl PresenterApp {
         self.active_doc_id = Some(doc_id.clone());
         self.page_input = current_page.to_string();
         self.doc_status = status_summary;
+        // Keep the address bar in step with a web page that became active.
+        if let Some(url) = source_url {
+            self.url_input = url;
+        }
 
         if needs_render {
             self.seek_and_render(doc_id, current_page);
         }
 
         if sync_to_agent && !already_active {
-            self.pending_sync_activate = Some(doc_path);
+            self.pending_sync_activate = Some(sync_ref);
             let page_already_loaded =
                 loaded_range.is_some_and(|(start, end)| (start..=end).contains(&current_page));
             if !page_already_loaded && (current_page > 1 || loaded_range.is_some()) {
@@ -617,16 +668,19 @@ impl PresenterApp {
             return;
         };
         let removed = self.open_docs.remove(idx);
-        let removed_canon = canonical_or_raw(&removed.info.path);
+        // A web page answers to its URL as well as to its cached copy.
+        let removed_refs = doc_refs(&removed.info);
         if record_locally_closed {
-            self.locally_closed_paths.insert(removed_canon.clone());
+            for reference in &removed_refs {
+                self.locally_closed_paths.insert(reference.clone());
+            }
         }
         self.pending_sync_opens
-            .retain(|path| canonical_or_raw(path) != removed_canon);
+            .retain(|path| !removed_refs.contains(&canonical_or_raw(path)));
         if self
             .pending_sync_activate
             .as_ref()
-            .is_some_and(|path| canonical_or_raw(path) == removed_canon)
+            .is_some_and(|path| removed_refs.contains(&canonical_or_raw(path)))
         {
             self.pending_sync_activate = None;
         }
@@ -862,8 +916,11 @@ impl PresenterApp {
                 let initial_loaded_range = pending.as_ref().and_then(|p| p.initial_loaded_range);
 
                 let doc_path = info.path.clone();
-                self.locally_closed_paths
-                    .remove(&canonical_or_raw(&doc_path));
+                let sync_ref = info_sync_ref(&info);
+                let source_url = info.source_url.clone();
+                for reference in doc_refs(&info) {
+                    self.locally_closed_paths.remove(&reference);
+                }
 
                 if let Some(existing_id) = self.find_doc_by_path(&doc_path) {
                     // Deduplicate concurrent loads of the same file.
@@ -896,6 +953,10 @@ impl PresenterApp {
                     self.active_doc_id = Some(doc_id.clone());
                     self.page_input = target_page.to_string();
                     self.doc_status = status_summary;
+                    // The address bar shows the page that is on screen.
+                    if let Some(url) = source_url {
+                        self.url_input = url;
+                    }
                 }
 
                 self.seek_and_render(&doc_id, target_page);
@@ -906,7 +967,7 @@ impl PresenterApp {
                 }
 
                 if sync_to_agent {
-                    self.queue_sync_open(doc_path);
+                    self.queue_sync_open(sync_ref);
                     self.pending_sync_page = None;
                 }
             }
@@ -1027,7 +1088,9 @@ impl PresenterApp {
                     if entry.active && sync_kind == Some(SyncKind::UserDocCommand) {
                         self.locally_closed_paths.remove(&canon);
                     }
-                    if path.is_file()
+                    // Web pages the agent opened are opened here as well.
+                    let loadable = sqwakvox_doc::web::is_url(path) || path.is_file();
+                    if loadable
                         && !self.locally_closed_paths.contains(&canon)
                         && !self.is_path_loading(&canon)
                     {
@@ -1367,6 +1430,7 @@ impl PresenterApp {
                 docs.push(DocumentContextRef {
                     doc_id: active.info.doc_id.0.clone(),
                     doc_path: active.info.path.clone(),
+                    url: active.info.source_url.clone(),
                     page: active.current_page,
                     page_count: active.info.page_count,
                     active: true,
@@ -1379,6 +1443,7 @@ impl PresenterApp {
                 docs.push(DocumentContextRef {
                     doc_id: doc.info.doc_id.0.clone(),
                     doc_path: doc.info.path.clone(),
+                    url: doc.info.source_url.clone(),
                     page: doc.current_page,
                     page_count: doc.info.page_count,
                     active: false,
@@ -1392,6 +1457,7 @@ impl PresenterApp {
         PromptContext {
             doc_id: target.map(|d| d.info.doc_id.0.clone()),
             doc_path: target.map(|d| d.info.path.clone()),
+            url: target.and_then(|d| d.info.source_url.clone()),
             page: target.map(|d| d.current_page),
             page_count: target.map(|d| d.info.page_count),
             selection,
@@ -1632,6 +1698,27 @@ impl PresenterApp {
 
                 if ui.button("Open Doc...").clicked() {
                     self.open_file_dialog();
+                }
+
+                ui.separator();
+                let url_response = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.url_input)
+                            .hint_text("https://…")
+                            .desired_width(190.0),
+                    )
+                    .on_hover_text(
+                        "Load a web page: it is rendered on the canvas and the URL is shared \
+                         with the ACP agent as prompt context",
+                    );
+                let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let submit_url = ui.button("Load").clicked()
+                    || (enter_pressed && (url_response.has_focus() || url_response.lost_focus()));
+                if submit_url {
+                    let raw = self.url_input.trim().to_string();
+                    if !raw.is_empty() {
+                        self.load_url(&raw);
+                    }
                 }
 
                 let active_snapshot = self.active_doc().map(|doc| {
@@ -2702,6 +2789,38 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The `http(s)` URL a path-like value stands for, when it is one.
+fn doc_url(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    sqwakvox_doc::web::is_url(path).then_some(text)
+}
+
+/// Identity used when telling the agent about an open document: a web page
+/// syncs its source URL, a file its own path.
+fn info_sync_ref(info: &DocInfo) -> PathBuf {
+    match &info.source_url {
+        Some(url) => PathBuf::from(url),
+        None => info.path.clone(),
+    }
+}
+
+fn doc_sync_ref(doc: &OpenDocument) -> PathBuf {
+    info_sync_ref(&doc.info)
+}
+
+/// Every identity a document answers to when reconciling with the agent: its
+/// canonical file path and, for a web page, its source URL.
+fn doc_refs(info: &DocInfo) -> Vec<PathBuf> {
+    let mut refs = vec![canonical_or_raw(&info.path)];
+    if let Some(url) = &info.source_url {
+        let url = PathBuf::from(url);
+        if !refs.contains(&url) {
+            refs.push(url);
+        }
+    }
+    refs
+}
+
 fn truncate_label(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -2754,8 +2873,13 @@ fn parse_numbered_item_prefix(line: &str) -> Option<(usize, &str)> {
 
 fn parse_local_doc_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.is_empty() {
         return None;
+    }
+    // The agent can hold web pages too; keep their URL so the presenter can
+    // open the same page locally.
+    if sqwakvox_doc::web::is_url(Path::new(trimmed)) {
+        return Some(PathBuf::from(trimmed));
     }
     let cleaned = trimmed.strip_prefix("file://").unwrap_or(trimmed);
     if cleaned.is_empty() {
@@ -3537,10 +3661,11 @@ mod tests {
         AcpEvent, ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionView, ContextScope,
         RectView, UiUpdate,
     };
+    use sqwakvox_doc::{DocId, DocInfo};
 
     use super::{
         AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChartPalette, ChatItem,
-        PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode,
+        OpenDocument, PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode,
         build_chat_layout_job_with_fonts, build_chat_layout_job_with_palette,
         default_agent_command_from_env, effective_render_dpi, ensure_proportional_hack_fallback,
         format_open_command, install_system_sans_font, page_display_size, parse_active_docs_range,
@@ -3736,7 +3861,7 @@ Employee provisions (Non-Current) +12.00%   |████████
     }
 
     #[test]
-    fn parse_agent_docs_list_extracts_multiple_documents_and_ignores_urls() {
+    fn parse_agent_docs_list_extracts_documents_and_keeps_web_page_urls() {
         let sample = "\
 Activated already-loaded document `report-b.pdf`.### Open Documents
 
@@ -3768,7 +3893,7 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
                 AgentDocEntry {
                     index: 3,
                     name: "docs-site".to_string(),
-                    path: None,
+                    path: Some(PathBuf::from("https://example.com/docs")),
                     active: false,
                     page_range: Some((1, 1)),
                 },
@@ -4063,6 +4188,93 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         let _ = fs::remove_file(path_a);
         let _ = fs::remove_file(path_b);
         let _ = fs::remove_file(path_c);
+    }
+
+    /// A web page loaded by the presenter must reach the agent as context.
+    fn web_doc(url: &str) -> DocInfo {
+        DocInfo {
+            doc_id: DocId::new("doc-web"),
+            path: PathBuf::from("/home/user/.cache/sqwakvox/web/example.com-abcd.html"),
+            title: "Example Docs".to_string(),
+            page_count: 3,
+            mime_type: "text/html".to_string(),
+            outline: Vec::new(),
+            source_url: Some(url.to_string()),
+        }
+    }
+
+    #[test]
+    fn prompt_context_passes_the_web_page_url_to_the_agent() {
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.open_docs.push(OpenDocument::new(
+            web_doc("https://example.com/docs"),
+            120,
+            1,
+        ));
+        app.active_doc_id = Some(DocId::new("doc-web"));
+
+        let context = app.build_prompt_context(None, false);
+        assert_eq!(context.url.as_deref(), Some("https://example.com/docs"));
+        assert_eq!(
+            context.doc_path.as_deref(),
+            Some(Path::new(
+                "/home/user/.cache/sqwakvox/web/example.com-abcd.html"
+            ))
+        );
+
+        let prefix = context.render_prefix().expect("prefix");
+        assert!(prefix.contains("URL: https://example.com/docs"));
+
+        let meta = context.meta().expect("meta");
+        assert_eq!(
+            meta["_document"]["url"].as_str(),
+            Some("https://example.com/docs")
+        );
+    }
+
+    #[test]
+    fn opening_the_same_url_again_reuses_the_page_and_syncs_the_url() {
+        let url = "https://example.com/docs";
+        let local = temp_doc("sync-local.md", "# Local");
+        let mut app = PresenterApp::new_disconnected(vec![local.clone()]);
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let local_id = app.find_doc_by_path(&local).expect("local document");
+
+        // The web page is open but another document is on screen.
+        app.open_docs.push(OpenDocument::new(web_doc(url), 120, 2));
+        app.active_doc_id = Some(local_id);
+        app.page_input = "1".to_string();
+
+        app.load_document(PathBuf::from(url));
+        assert_eq!(app.open_docs.len(), 2, "no duplicate tab for the URL");
+        assert!(
+            app.pending_loads.is_empty(),
+            "the page is not fetched a second time"
+        );
+        assert_eq!(
+            app.active_doc_id.as_ref().map(DocId::as_str),
+            Some("doc-web")
+        );
+        assert_eq!(app.page_input, "2", "the web page's own page state is used");
+        assert_eq!(app.url_input, url, "address bar follows the page");
+
+        // The agent is told about the URL rather than the cached copy.
+        assert_eq!(app.pending_sync_activate.as_deref(), Some(Path::new(url)));
+
+        let _ = fs::remove_file(local);
+    }
+
+    #[test]
+    fn address_bar_rejects_non_web_input_without_touching_the_document_worker() {
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_url("ftp://example.com/file");
+        assert!(app.open_docs.is_empty());
+        assert!(app.pending_loads.is_empty());
+        assert!(app.doc_status.contains("URL error"));
+
+        app.load_url("   ");
+        assert!(app.open_docs.is_empty());
+        assert!(app.pending_loads.is_empty());
     }
 
     #[test]

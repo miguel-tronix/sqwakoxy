@@ -6,7 +6,7 @@
 //! JSON-RPC or on a pending permission prompt.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -932,32 +932,57 @@ fn prompt_blocks(text: &str, context: &PromptContext) -> Vec<ContentBlock> {
         && !context.documents.is_empty()
     {
         for doc in &context.documents {
-            let desc = if doc.active {
+            let desc = if doc.url.is_some() {
+                "Web page currently open in the presenter"
+            } else if doc.active {
                 "Active document currently open in the presenter"
             } else {
                 "Open document included in multi-document context"
             };
+            let (name, uri) = document_link(&doc.doc_path, doc.url.as_deref());
             blocks.push(ContentBlock::ResourceLink(
-                agent_client_protocol::v1::schema::ResourceLink::new(
-                    doc.doc_path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("document"),
-                    format!("file://{}", doc.doc_path.display()),
-                )
-                .description(desc),
+                agent_client_protocol::v1::schema::ResourceLink::new(name, uri).description(desc),
             ));
         }
     } else if let Some(path) = &context.doc_path {
+        let desc = if context.url.is_some() {
+            "Web page currently open in the presenter"
+        } else {
+            "Document currently open in the presenter"
+        };
+        let (name, uri) = document_link(path, context.url.as_deref());
         blocks.push(ContentBlock::ResourceLink(
-            agent_client_protocol::v1::schema::ResourceLink::new(
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("document"),
-                format!("file://{}", path.display()),
-            )
-            .description("Document currently open in the presenter"),
+            agent_client_protocol::v1::schema::ResourceLink::new(name, uri).description(desc),
         ));
     }
     blocks
+}
+
+/// Name and URI for a document resource link.
+///
+/// Web pages advertise their real `https://` URI so the connected agent can
+/// open the page itself; local files keep the usual `file://` URI.
+fn document_link(doc_path: &Path, url: Option<&str>) -> (String, String) {
+    match url {
+        Some(url) => (link_label(url), url.to_string()),
+        None => (
+            doc_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("document")
+                .to_string(),
+            format!("file://{}", doc_path.display()),
+        ),
+    }
+}
+
+fn link_label(url: &str) -> String {
+    let trimmed = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let mut label: String = trimmed.chars().take(47).collect();
+    if trimmed.chars().count() > 47 {
+        label.push('…');
+    }
+    label
 }
