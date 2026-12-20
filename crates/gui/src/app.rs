@@ -2326,8 +2326,26 @@ impl PresenterApp {
                                 if is_active {
                                     text = text.strong();
                                 }
-                                let resp =
-                                    ui.selectable_label(is_active, text).on_hover_text(hover);
+                                // Reserve room for the close button and truncate the label to
+                                // what is left. An unbounded label here would make egui widen the
+                                // sidebar to fit long document titles, and that stretched width
+                                // is what gets persisted as the panel size.
+                                let close_space =
+                                    ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
+                                let label_width = (ui.available_width() - close_space).max(40.0);
+                                let resp = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(label_width, ui.spacing().interact_size.y),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Button::selectable(is_active, text)
+                                                    .truncate(),
+                                            )
+                                        },
+                                    )
+                                    .inner
+                                    .on_hover_text(hover);
                                 if resp.clicked() {
                                     switch_to = Some(doc_id.clone());
                                 }
@@ -2612,34 +2630,40 @@ impl PresenterApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("ACP Chat");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("»")
-                            .on_hover_text("Collapse ACP Chat panel")
-                            .clicked()
-                        {
-                            self.show_chat_pane = false;
-                        }
-                        if ui.button("New Session").clicked() {
-                            self.queued_prompts.clear();
-                            if self.acp.is_some() {
-                                self.clear_all_chats();
-                                self.plan.clear();
-                                self.subagents.clear();
-                                if let Some(client) = &self.acp {
-                                    client.send(AcpCommand::NewSession);
-                                }
+                    // Wrapping matters here: a non-wrapping right-to-left cluster is a single
+                    // widget whose natural width (heading + buttons) becomes a hard width floor
+                    // for the panel, so the user's resize below that floor silently snaps back.
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            if ui
+                                .small_button("»")
+                                .on_hover_text("Collapse ACP Chat panel")
+                                .clicked()
+                            {
+                                self.show_chat_pane = false;
                             }
-                            self.reset_agent_doc_sync();
-                        }
-                        if self.turn_active
-                            && ui.button("Cancel").clicked()
-                            && let Some(client) = &self.acp
-                        {
-                            self.queued_prompts.clear();
-                            client.send(AcpCommand::Cancel);
-                        }
-                    });
+                            if ui.button("New Session").clicked() {
+                                self.queued_prompts.clear();
+                                if self.acp.is_some() {
+                                    self.clear_all_chats();
+                                    self.plan.clear();
+                                    self.subagents.clear();
+                                    if let Some(client) = &self.acp {
+                                        client.send(AcpCommand::NewSession);
+                                    }
+                                }
+                                self.reset_agent_doc_sync();
+                            }
+                            if self.turn_active
+                                && ui.button("Cancel").clicked()
+                                && let Some(client) = &self.acp
+                            {
+                                self.queued_prompts.clear();
+                                client.send(AcpCommand::Cancel);
+                            }
+                        },
+                    );
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -2697,7 +2721,11 @@ impl PresenterApp {
                                 }
                                 ChatItem::Tool(call) => {
                                     ui.group(|ui| {
-                                        ui.horizontal(|ui| {
+                                        // Wrapped on purpose: a non-wrapping row makes egui grow
+                                        // the panel to fit the widest tool title, and that stretched
+                                        // width is then persisted as the panel size, so the user's
+                                        // resize never sticks (long real-agent titles vs short mock ones).
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 RichText::new(format!("[{}]", call.kind))
                                                     .monospace(),
@@ -2829,7 +2857,8 @@ impl PresenterApp {
                     self.focus_prompt_input = false;
                 }
                 let ctrl_enter = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
+                // Wrapped so this row can never set a width floor for the panel.
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Send").clicked() || ctrl_enter {
                         self.send_prompt();
                     }
@@ -4248,7 +4277,7 @@ mod tests {
     use sqwakvox_acp::doc as acp_doc;
     use sqwakvox_acp::{
         AcpEvent, ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionView, ContextScope,
-        DocRequest, RectView, UiUpdate,
+        DocRequest, RectView, ToolCallView, UiUpdate,
     };
     use sqwakvox_doc::{DocId, DocInfo};
 
@@ -5273,5 +5302,133 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         // Prose that happens to mention a dash is not a table.
         assert!(!super::is_table_block(&["one line", "another line"]));
         assert!(!super::is_table_block(&["│"]));
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel widths are decided by the user's resize, never by the content
+    // -----------------------------------------------------------------------
+
+    /// Renders `render` for four frames and reports the width egui persisted
+    /// for the panel after each one.
+    ///
+    /// [`egui::Panel`] derives its rendered rect from its content, and that
+    /// rendered rect is what gets written back into the panel state. So any
+    /// content wider than the requested size shows up here as a width larger
+    /// than the one we asked for — and once persisted it wins over the user's
+    /// drag.
+    ///
+    /// After the first frame the state is overwritten with `seeded_width`,
+    /// which is what a completed resize drag would have stored.
+    fn persisted_panel_widths(
+        id_salt: &str,
+        seeded_width: f32,
+        app: &mut PresenterApp,
+        render: impl Fn(&mut PresenterApp, &mut egui::Ui),
+    ) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut widths = Vec::new();
+        let mut id = egui::Id::NULL;
+        for frame in 0..4 {
+            if frame == 1 {
+                let rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(seeded_width, 900.0));
+                ctx.data_mut(|data| {
+                    data.insert_persisted(id, egui::PanelState { outer_rect: rect })
+                });
+            }
+            let mut width = 0.0;
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                id = ui.scope_id().with(id_salt);
+                render(app, ui);
+                width = egui::PanelState::load(ui.ctx(), id)
+                    .map(|state| state.outer_rect.width())
+                    .unwrap_or_default();
+            });
+            out.textures_delta.clear();
+            widths.push(width);
+        }
+        widths
+    }
+
+    fn assert_width_sticks(widths: &[f32], seeded: f32, what: &str) {
+        // Frame 0 runs at the panel's default size; frames 1.. must hold the
+        // width we seeded, i.e. the width the user dragged to.
+        for (frame, width) in widths.iter().enumerate().skip(1) {
+            assert!(
+                (width - seeded).abs() <= 1.0,
+                "{what}: frame {frame} is {width} px wide, expected the chosen {seeded} px. \
+                 Content is forcing the panel wider, so the resize snaps back."
+            );
+        }
+    }
+
+    fn app_with_long_content() -> PresenterApp {
+        let title = "an-extremely-long-unbroken-document-title-0123456789.pdf";
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.open_docs.push(OpenDocument::new(
+            DocInfo {
+                doc_id: DocId::new("doc-long"),
+                path: PathBuf::from(format!("/home/user/downloads/{title}")),
+                title: title.to_string(),
+                page_count: 12,
+                mime_type: "application/pdf".to_string(),
+                outline: Vec::new(),
+                source_url: None,
+            },
+            120,
+            1,
+        ));
+        app.active_doc_id = Some(DocId::new("doc-long"));
+        app.open_docs[0]
+            .chat
+            .push(ChatItem::Tool(Box::new(ToolCallView {
+                tool_call_id: "call-1".to_string(),
+                title: "Edit /home/user/projects/really/deep/directory/tree/src/module/file.rs"
+                    .to_string(),
+                kind: "Edit".to_string(),
+                status: "completed".to_string(),
+                ..Default::default()
+            })));
+        app.open_docs[0].chat.push(ChatItem::Agent(format!(
+            "{}{}",
+            "word ".repeat(40),
+            "unbroken".repeat(60)
+        )));
+        app.open_docs[0].chat.push(ChatItem::Notice {
+            severity: "error".to_string(),
+            title: "A".repeat(200),
+            description: Some("B".repeat(200)),
+        });
+        app
+    }
+
+    #[test]
+    fn chat_panel_width_is_not_forced_by_the_conversation() {
+        // The default width, then two widths a user could have dragged to.
+        for chosen in [390.0, 300.0, 240.0] {
+            let mut app = app_with_long_content();
+            let widths = persisted_panel_widths("chat_pane", chosen, &mut app, |app, ui| {
+                app.render_right_chat_pane(ui);
+            });
+            assert_width_sticks(&widths, chosen, "chat panel");
+        }
+    }
+
+    #[test]
+    fn document_sidebar_width_is_not_forced_by_document_titles() {
+        for chosen in [250.0, 200.0] {
+            let mut app = app_with_long_content();
+            let widths = persisted_panel_widths("left_sidebar", chosen, &mut app, |app, ui| {
+                app.render_left_sidebar(ui);
+            });
+            assert_width_sticks(&widths, chosen, "document sidebar");
+        }
     }
 }
