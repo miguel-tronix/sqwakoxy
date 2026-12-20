@@ -33,8 +33,8 @@ use std::thread;
 use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 
-pub mod web;
 mod epub_render;
+pub mod web;
 
 /// Maximum number of rendered pages kept in memory per document.
 const PAGE_CACHE_LIMIT: usize = 24;
@@ -322,18 +322,39 @@ impl DocumentEngine {
                     .and_then(|value| value.to_str())
                     .unwrap_or("document")
                     .to_string();
-                (kind, canonical.clone(), title, page_count, Vec::new(), Vec::new())
+                (
+                    kind,
+                    canonical.clone(),
+                    title,
+                    page_count,
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
             DocKind::Text => {
                 let body = read_text(&canonical)?;
                 let (text_pages, outline) = paginate_text(&body);
                 let title = text_title(&body).unwrap_or_else(|| file_stem_title(&canonical));
                 let page_count = text_pages.len().max(1) as u32;
-                (kind, canonical.clone(), title, page_count, outline, text_pages)
+                (
+                    kind,
+                    canonical.clone(),
+                    title,
+                    page_count,
+                    outline,
+                    text_pages,
+                )
             }
             DocKind::Html => {
                 let (title, page_count, outline, text_pages) = load_html(&canonical)?;
-                (kind, canonical.clone(), title, page_count, outline, text_pages)
+                (
+                    kind,
+                    canonical.clone(),
+                    title,
+                    page_count,
+                    outline,
+                    text_pages,
+                )
             }
             DocKind::Epub => {
                 let fallback_title = epub::doc::EpubDoc::new(&canonical)
@@ -355,7 +376,14 @@ impl DocumentEngine {
                     )
                 } else {
                     let (title, page_count, outline, text_pages) = load_epub(&canonical)?;
-                    (kind, canonical.clone(), title, page_count, outline, text_pages)
+                    (
+                        kind,
+                        canonical.clone(),
+                        title,
+                        page_count,
+                        outline,
+                        text_pages,
+                    )
                 }
             }
         };

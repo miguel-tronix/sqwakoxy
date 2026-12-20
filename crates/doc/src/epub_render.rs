@@ -157,10 +157,7 @@ fn sanitize_rel_path(rel: &Path) -> Option<PathBuf> {
     }
 }
 
-fn extract_resources<R: std::io::Read + std::io::Seek>(
-    epub: &mut EpubDoc<R>,
-    content_dir: &Path,
-) {
+fn extract_resources<R: std::io::Read + std::io::Seek>(epub: &mut EpubDoc<R>, content_dir: &Path) {
     let items: Vec<(String, PathBuf)> = epub
         .resources
         .iter()
@@ -183,10 +180,7 @@ fn extract_resources<R: std::io::Read + std::io::Seek>(
     }
 }
 
-fn build_book_html<R: std::io::Read + std::io::Seek>(
-    epub: &mut EpubDoc<R>,
-    title: &str,
-) -> String {
+fn build_book_html<R: std::io::Read + std::io::Seek>(epub: &mut EpubDoc<R>, title: &str) -> String {
     let num_chapters = epub.get_num_chapters();
     let mut head_styles = String::new();
     let mut seen_links = HashSet::new();
@@ -234,7 +228,8 @@ fn collect_head_styles(
     out: &mut String,
 ) {
     let lower = html.to_ascii_lowercase();
-    let head_slice = if let (Some(start), Some(end)) = (lower.find("<head"), lower.find("</head>")) {
+    let head_slice = if let (Some(start), Some(end)) = (lower.find("<head"), lower.find("</head>"))
+    {
         if let Some(gt) = html[start..].find('>') {
             let body_start = start + gt + 1;
             if body_start <= end {
@@ -454,11 +449,7 @@ fn collect_nav_outline(
                 .map(|(idx, _)| idx as u32 + 1);
             let page = matched.unwrap_or(*search_from_page).clamp(1, page_count);
             *search_from_page = page;
-            out.push(OutlineItem {
-                title,
-                page,
-                level,
-            });
+            out.push(OutlineItem { title, page, level });
         }
         if !nav.children.is_empty() {
             collect_nav_outline(

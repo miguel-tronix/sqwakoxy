@@ -224,6 +224,18 @@ struct QueuedPrompt {
     sync_kind: Option<SyncKind>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct ChatPaneMetrics {
+    panel_rect: egui::Rect,
+    composer_rect: egui::Rect,
+    scroll_inner_rect: egui::Rect,
+    scroll_content_height: f32,
+    scroll_offset_y: f32,
+    prompt_rect: egui::Rect,
+    send_button_rect: egui::Rect,
+}
+
 pub struct PresenterApp {
     // Document engine
     doc_service: DocService,
@@ -290,6 +302,8 @@ pub struct PresenterApp {
     show_key_modal: bool,
     api_key_provider: String,
     api_key_input: String,
+    #[cfg(test)]
+    last_chat_pane_metrics: Option<ChatPaneMetrics>,
 }
 
 impl PresenterApp {
@@ -359,6 +373,8 @@ impl PresenterApp {
             show_key_modal: false,
             api_key_provider: String::new(),
             api_key_input: String::new(),
+            #[cfg(test)]
+            last_chat_pane_metrics: None,
         };
 
         for path in initial_docs {
@@ -2630,7 +2646,7 @@ impl PresenterApp {
             self.context_scope = ContextScope::ActiveDocument;
         }
 
-        egui::Panel::right("chat_pane")
+        let panel_resp = egui::Panel::right("chat_pane")
             .default_size(390.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2676,213 +2692,297 @@ impl PresenterApp {
                     }
                     None => format!("Doc: {active_doc_label}"),
                 };
-                ui.add(
-                    egui::Label::new(RichText::new(&doc_banner).small().strong()).truncate(),
-                )
-                .on_hover_text(&doc_banner);
+                ui.add(egui::Label::new(RichText::new(&doc_banner).small().strong()).truncate())
+                    .on_hover_text(&doc_banner);
                 ui.separator();
+
+                // Pin the composer to the bottom of the chat panel so its exact
+                // height (including wrapped slash commands and multiline input)
+                // is reserved first, and the conversation scrolls in the space
+                // above it without ever pushing the prompt box or Send button
+                // off-screen.
+                let composer_id = ui.scope_id().with("chat_composer");
+                let prev_composer_height = egui::PanelState::load(ui.ctx(), composer_id)
+                    .map(|state| state.outer_rect.height());
+                let composer_resp = egui::Panel::bottom("chat_composer")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .default_size(220.0)
+                    .show(ui, |ui| {
+                        ui.separator();
+                        if !self.commands.is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt("chat_commands_scroll")
+                                .max_height(72.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for cmd in &self.commands {
+                                            if ui
+                                                .small_button(format!("/{}", cmd.name))
+                                                .on_hover_text(&cmd.description)
+                                                .clicked()
+                                            {
+                                                self.prompt_input = format!("/{} ", cmd.name);
+                                                self.focus_prompt_input = true;
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Context:").small());
+                            ui.selectable_value(
+                                &mut self.context_scope,
+                                ContextScope::ActiveDocument,
+                                RichText::new("Active doc").small(),
+                            )
+                            .on_hover_text(
+                                "Attach only the currently active document to prompts (default)",
+                            );
+
+                            let all_label = match &expert_area {
+                                Some(area) if open_doc_count > 1 => {
+                                    format!("All {open_doc_count} docs ({area})")
+                                }
+                                _ if open_doc_count > 1 => format!("All {open_doc_count} docs"),
+                                _ => "All open docs".to_string(),
+                            };
+                            ui.add_enabled_ui(open_doc_count > 1, |ui| {
+                                let resp = ui
+                                    .add(
+                                        egui::Button::selectable(
+                                            self.context_scope == ContextScope::AllOpenDocuments,
+                                            RichText::new(&all_label).small(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(
+                                        "Interrogate all open documents in the current expert area",
+                                    );
+                                if resp.clicked() {
+                                    self.context_scope = ContextScope::AllOpenDocuments;
+                                }
+                            });
+                        });
+
+                        let snippet = match self.active_doc_mut() {
+                            Some(doc) => &mut doc.selection_snippet,
+                            None => &mut self.global_selection_snippet,
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(snippet)
+                                .hint_text("Optional selected snippet to attach as context...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        let prompt_hint = if self.context_scope == ContextScope::AllOpenDocuments
+                            && open_doc_count > 1
+                        {
+                            "Ask across all open documents or run /command... (Ctrl+Enter to send)"
+                        } else {
+                            "Ask about the active document or run /command... (Ctrl+Enter to send)"
+                        };
+                        let prompt_box = ui.scope(|ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("chat_prompt_scroll")
+                                .max_height(120.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.prompt_input)
+                                            .hint_text(prompt_hint)
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                })
+                                .inner
+                        });
+                        let prompt_resp = prompt_box.inner;
+                        if self.focus_prompt_input {
+                            prompt_resp.request_focus();
+                            self.focus_prompt_input = false;
+                        }
+                        let ctrl_enter =
+                            ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+                        // Wrapped so this row can never set a width floor for the panel.
+                        let send_resp = ui
+                            .horizontal_wrapped(|ui| {
+                                let send_btn = ui.button("Send");
+                                if send_btn.clicked() || ctrl_enter {
+                                    self.send_prompt();
+                                }
+                                if self.turn_active {
+                                    ui.spinner();
+                                    if !self.queued_prompts.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "({} queued)",
+                                                self.queued_prompts.len()
+                                            ))
+                                            .small()
+                                            .weak(),
+                                        );
+                                    }
+                                }
+                                send_btn
+                            })
+                            .inner;
+                        (prompt_box.response.rect, send_resp.rect)
+                    });
+                let (prompt_rect, send_button_rect) = composer_resp.inner;
+                let new_composer_height = egui::PanelState::load(ui.ctx(), composer_id)
+                    .map(|state| state.outer_rect.height());
+                let composer_resized = match (prev_composer_height, new_composer_height) {
+                    (Some(prev), Some(new)) => (prev - new).abs() > 0.5,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if composer_resized {
+                    ui.ctx().request_repaint();
+                }
 
                 let chat_scroll_id = self
                     .active_doc_id
                     .as_ref()
                     .map(|id| format!("chat_scroll_{id}"))
                     .unwrap_or_else(|| "chat_scroll_global".to_string());
-                let available_height = (ui.available_height() - 180.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(chat_scroll_id)
-                    .max_height(available_height)
-                    .stick_to_bottom(true)
+                let scroll_output = egui::CentralPanel::no_frame()
                     .show(ui, |ui| {
-                        let chat_items = self.active_chat().to_vec();
-                        if chat_items.is_empty() {
-                            ui.label(
-                                RichText::new("No messages for this document yet.")
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                        for item in &chat_items {
-                            match item {
-                                ChatItem::User(text) => {
-                                    ui.group(|ui| {
-                                        ui.label(RichText::new("You").strong());
-                                        render_chat_text(ui, text, false, dark_mode);
-                                    });
-                                }
-                                ChatItem::Agent(text) => {
-                                    ui.group(|ui| {
-                                        ui.label(RichText::new("Agent").strong());
-                                        render_chat_text(ui, text, false, dark_mode);
-                                    });
-                                }
-                                ChatItem::Thought(text) => {
-                                    ui.collapsing("Thinking trace", |ui| {
-                                        render_chat_text(ui, text, true, dark_mode);
-                                    });
-                                }
-                                ChatItem::Tool(call) => {
-                                    ui.group(|ui| {
-                                        // Wrapped on purpose: a non-wrapping row makes egui grow
-                                        // the panel to fit the widest tool title, and that stretched
-                                        // width is then persisted as the panel size, so the user's
-                                        // resize never sticks (long real-agent titles vs short mock ones).
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("[{}]", call.kind))
-                                                    .monospace(),
-                                            );
-                                            ui.label(RichText::new(&call.title).strong());
-                                            ui.label(
-                                                RichText::new(format!("({})", call.status)).small(),
-                                            );
-                                        });
-                                        for loc in &call.locations {
-                                            let line = loc
-                                                .line
-                                                .map(|l| format!(":{l}"))
-                                                .unwrap_or_default();
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}{}",
-                                                    loc.path.display(),
-                                                    line
-                                                ))
-                                                .small(),
-                                            );
-                                        }
-                                        for body in &call.content {
-                                            render_chat_text(ui, body, true, dark_mode);
-                                        }
-                                    });
-                                }
-                                ChatItem::SessionMessage {
-                                    sender,
-                                    recipient,
-                                    text,
-                                } => {
-                                    let route = format!(
-                                        "{} → {}",
-                                        sender.as_deref().unwrap_or("agent"),
-                                        recipient.as_deref().unwrap_or("parent")
+                        egui::ScrollArea::vertical()
+                            .id_salt(chat_scroll_id)
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let chat_items = self.active_chat().to_vec();
+                                if chat_items.is_empty() {
+                                    ui.label(
+                                        RichText::new("No messages for this document yet.")
+                                            .small()
+                                            .weak(),
                                     );
-                                    ui.group(|ui| {
-                                        ui.label(RichText::new(route).small().strong());
-                                        render_chat_text(ui, text, false, dark_mode);
-                                    });
                                 }
-                                ChatItem::Notice {
-                                    severity,
-                                    title,
-                                    description,
-                                } => {
-                                    ui.group(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("[{severity}] {title}")).strong(),
-                                        );
-                                        if let Some(desc) = description {
-                                            render_chat_text(ui, desc, true, dark_mode);
+                                for (idx, item) in chat_items.iter().enumerate() {
+                                    ui.push_id(idx, |ui| match item {
+                                        ChatItem::User(text) => {
+                                            ui.group(|ui| {
+                                                ui.label(RichText::new("You").strong());
+                                                render_chat_text(ui, text, false, dark_mode);
+                                            });
+                                        }
+                                        ChatItem::Agent(text) => {
+                                            ui.group(|ui| {
+                                                ui.label(RichText::new("Agent").strong());
+                                                render_chat_text(ui, text, false, dark_mode);
+                                            });
+                                        }
+                                        ChatItem::Thought(text) => {
+                                            ui.collapsing("Thinking trace", |ui| {
+                                                render_chat_text(ui, text, true, dark_mode);
+                                            });
+                                        }
+                                        ChatItem::Tool(call) => {
+                                            ui.group(|ui| {
+                                                // Wrapped on purpose: a non-wrapping row makes egui grow
+                                                // the panel to fit the widest tool title, and that stretched
+                                                // width is then persisted as the panel size, so the user's
+                                                // resize never sticks (long real-agent titles vs short mock ones).
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("[{}]", call.kind))
+                                                            .monospace(),
+                                                    );
+                                                    ui.label(RichText::new(&call.title).strong());
+                                                    ui.label(
+                                                        RichText::new(format!("({})", call.status))
+                                                            .small(),
+                                                    );
+                                                });
+                                                for loc in &call.locations {
+                                                    let line = loc
+                                                        .line
+                                                        .map(|l| format!(":{l}"))
+                                                        .unwrap_or_default();
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}{}",
+                                                            loc.path.display(),
+                                                            line
+                                                        ))
+                                                        .small(),
+                                                    );
+                                                }
+                                                for body in &call.content {
+                                                    render_chat_text(ui, body, true, dark_mode);
+                                                }
+                                            });
+                                        }
+                                        ChatItem::SessionMessage {
+                                            sender,
+                                            recipient,
+                                            text,
+                                        } => {
+                                            let route = format!(
+                                                "{} → {}",
+                                                sender.as_deref().unwrap_or("agent"),
+                                                recipient.as_deref().unwrap_or("parent")
+                                            );
+                                            ui.group(|ui| {
+                                                ui.label(RichText::new(route).small().strong());
+                                                render_chat_text(ui, text, false, dark_mode);
+                                            });
+                                        }
+                                        ChatItem::Notice {
+                                            severity,
+                                            title,
+                                            description,
+                                        } => {
+                                            ui.group(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("[{severity}] {title}"))
+                                                        .strong(),
+                                                );
+                                                if let Some(desc) = description {
+                                                    render_chat_text(ui, desc, true, dark_mode);
+                                                }
+                                            });
                                         }
                                     });
                                 }
-                            }
-                        }
-                    });
-
-                ui.separator();
-                if !self.commands.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for cmd in &self.commands {
-                            if ui
-                                .small_button(format!("/{}", cmd.name))
-                                .on_hover_text(&cmd.description)
-                                .clicked()
-                            {
-                                self.prompt_input = format!("/{} ", cmd.name);
-                                self.focus_prompt_input = true;
-                            }
-                        }
-                    });
-                }
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Context:").small());
-                    ui.selectable_value(
-                        &mut self.context_scope,
-                        ContextScope::ActiveDocument,
-                        RichText::new("Active doc").small(),
-                    )
-                    .on_hover_text(
-                        "Attach only the currently active document to prompts (default)",
-                    );
-
-                    let all_label = match &expert_area {
-                        Some(area) if open_doc_count > 1 => {
-                            format!("All {open_doc_count} docs ({area})")
-                        }
-                        _ if open_doc_count > 1 => format!("All {open_doc_count} docs"),
-                        _ => "All open docs".to_string(),
-                    };
-                    ui.add_enabled_ui(open_doc_count > 1, |ui| {
-                        let resp = ui
-                            .add(
-                                egui::Button::selectable(
-                                    self.context_scope == ContextScope::AllOpenDocuments,
-                                    RichText::new(&all_label).small(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(
-                                "Interrogate all open documents in the current expert area",
-                            );
-                        if resp.clicked() {
-                            self.context_scope = ContextScope::AllOpenDocuments;
-                        }
-                    });
-                });
-
-                let snippet = match self.active_doc_mut() {
-                    Some(doc) => &mut doc.selection_snippet,
-                    None => &mut self.global_selection_snippet,
-                };
-                ui.add(
-                    egui::TextEdit::singleline(snippet)
-                        .hint_text("Optional selected snippet to attach as context...")
-                        .desired_width(f32::INFINITY),
-                );
-                let prompt_hint =
-                    if self.context_scope == ContextScope::AllOpenDocuments && open_doc_count > 1 {
-                        "Ask across all open documents or run /command... (Ctrl+Enter to send)"
-                    } else {
-                        "Ask about the active document or run /command... (Ctrl+Enter to send)"
-                    };
-                let prompt_resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.prompt_input)
-                        .hint_text(prompt_hint)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                );
-                if self.focus_prompt_input {
-                    prompt_resp.request_focus();
-                    self.focus_prompt_input = false;
-                }
-                let ctrl_enter = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                // Wrapped so this row can never set a width floor for the panel.
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Send").clicked() || ctrl_enter {
-                        self.send_prompt();
-                    }
-                    if self.turn_active {
-                        ui.spinner();
-                        if !self.queued_prompts.is_empty() {
-                            ui.label(
-                                RichText::new(format!("({} queued)", self.queued_prompts.len()))
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                    }
-                });
+                            })
+                    })
+                    .inner;
+                (
+                    composer_resp.response.rect,
+                    scroll_output.inner_rect,
+                    scroll_output.content_size.y,
+                    scroll_output.state.clamped_offset().y,
+                    prompt_rect,
+                    send_button_rect,
+                )
             });
+        #[cfg(test)]
+        {
+            let (
+                composer_rect,
+                scroll_inner_rect,
+                scroll_content_height,
+                scroll_offset_y,
+                prompt_rect,
+                send_button_rect,
+            ) = panel_resp.inner;
+            self.last_chat_pane_metrics = Some(ChatPaneMetrics {
+                panel_rect: panel_resp.response.rect,
+                composer_rect,
+                scroll_inner_rect,
+                scroll_content_height,
+                scroll_offset_y,
+                prompt_rect,
+                send_button_rect,
+            });
+        }
+        #[cfg(not(test))]
+        let _ = panel_resp;
     }
 
     fn render_key_modal(&mut self, ctx: &egui::Context) {
@@ -5580,7 +5680,8 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
             app.open_docs[0].chat.push(ChatItem::SessionMessage {
                 sender: Some("coordinator-agent".to_string()),
                 recipient: Some("research-worker-1".to_string()),
-                text: "Message with unbroken_identifier_0123456789_0123456789_0123456789".to_string(),
+                text: "Message with unbroken_identifier_0123456789_0123456789_0123456789"
+                    .to_string(),
             });
             app.open_docs[0]
                 .chat
@@ -5625,5 +5726,209 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
             });
             assert_width_sticks(&widths, chosen, "document sidebar");
         }
+    }
+
+    fn app_with_long_conversation_and_commands() -> PresenterApp {
+        use sqwakvox_acp::event::{CommandView, ConfigOptionChoiceView};
+
+        let mut app = app_with_long_content();
+        app.open_docs.push(OpenDocument::new(
+            DocInfo {
+                doc_id: DocId::new("doc-second"),
+                path: PathBuf::from("/home/user/downloads/second-doc.pdf"),
+                title: "Second Document.pdf".to_string(),
+                page_count: 100,
+                mime_type: "application/pdf".to_string(),
+                outline: Vec::new(),
+                source_url: None,
+            },
+            120,
+            1,
+        ));
+        app.commands = [
+            "open", "show", "docs", "switch", "close", "page", "more", "validate", "search",
+            "skills", "clear", "model", "key", "status",
+        ]
+        .into_iter()
+        .map(|name| CommandView {
+            name: name.to_string(),
+            description: format!("Run /{name}"),
+        })
+        .collect();
+        app.config_options = vec![ConfigOptionView {
+            id: "domain".to_string(),
+            name: "Expert Area".to_string(),
+            description: None,
+            category: Some("mode".to_string()),
+            kind: ConfigOptionKindView::Select {
+                current_value: "swe".to_string(),
+                options: vec![ConfigOptionChoiceView {
+                    id: "swe".to_string(),
+                    name: "Software Engineering".to_string(),
+                    description: None,
+                    group: None,
+                }],
+            },
+        }];
+
+        for turn in 0..10 {
+            app.open_docs[0]
+                .chat
+                .push(ChatItem::User(format!("Question {turn}: summarize chapter {turn} and compare it with the earlier document.")));
+            app.open_docs[0].chat.push(ChatItem::Thought(format!(
+                "Thinking trace #{turn}: inspecting loaded pages and cross-checking citations."
+            )));
+            app.open_docs[0].chat.push(ChatItem::Agent(format!(
+                "Answer {turn}:\n{}\n{}",
+                "Detailed analysis of the loaded document section. ".repeat(8),
+                "Follow-up findings and references to earlier pages. ".repeat(6),
+            )));
+        }
+        app
+    }
+
+    #[test]
+    fn chat_panel_scrolls_and_keeps_composer_and_send_button_visible() {
+        for window_size in [egui::vec2(1440.0, 900.0), egui::vec2(1280.0, 680.0)] {
+            let mut app = app_with_long_conversation_and_commands();
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window_size)),
+                ..Default::default()
+            };
+
+            // Run a few frames so the bottom composer panel settles to its exact measured height.
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    app.render_top_bar(ui);
+                    if app.show_left_sidebar {
+                        app.render_left_sidebar(ui);
+                    }
+                    app.render_right_chat_pane(ui);
+                    app.render_center_document(ui);
+                });
+                out.textures_delta.clear();
+            }
+
+            let metrics = app
+                .last_chat_pane_metrics
+                .expect("chat pane should record layout metrics");
+
+            assert!(
+                metrics.send_button_rect.height() > 0.0,
+                "Send button should have non-zero height"
+            );
+            assert!(
+                metrics.send_button_rect.max.y <= metrics.panel_rect.max.y + 0.5,
+                "window {window_size:?}: Send button bottom ({}) extends past chat panel bottom ({})",
+                metrics.send_button_rect.max.y,
+                metrics.panel_rect.max.y,
+            );
+            assert!(
+                metrics.prompt_rect.max.y <= metrics.send_button_rect.min.y + 0.5,
+                "window {window_size:?}: prompt box bottom ({}) should sit above Send button top ({})",
+                metrics.prompt_rect.max.y,
+                metrics.send_button_rect.min.y,
+            );
+            assert!(
+                metrics.scroll_inner_rect.max.y <= metrics.composer_rect.min.y + 1.0,
+                "window {window_size:?}: chat scroll area ({}) must not overlap composer ({})",
+                metrics.scroll_inner_rect.max.y,
+                metrics.composer_rect.min.y,
+            );
+            assert!(
+                metrics.scroll_inner_rect.height() >= 120.0,
+                "window {window_size:?}: chat scroll viewport ({}) is unexpectedly tiny",
+                metrics.scroll_inner_rect.height(),
+            );
+            assert!(
+                metrics.scroll_content_height > metrics.scroll_inner_rect.height(),
+                "window {window_size:?}: long chat ({}) should overflow viewport ({}) so it scrolls",
+                metrics.scroll_content_height,
+                metrics.scroll_inner_rect.height(),
+            );
+
+            // Stick-to-bottom starts scrolled to the end; scrolling up with the mouse wheel
+            // over the conversation viewport must actually move the scroll offset.
+            let initial_offset = metrics.scroll_offset_y;
+            assert!(
+                initial_offset > 0.0,
+                "window {window_size:?}: stick_to_bottom should start scrolled down (got {initial_offset})"
+            );
+
+            let mut wheel_input = input.clone();
+            let hover_pos = metrics.scroll_inner_rect.center();
+            wheel_input
+                .events
+                .push(egui::Event::PointerMoved(hover_pos));
+            wheel_input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 240.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            let mut out = ctx.run_ui(wheel_input, |ui| {
+                app.render_top_bar(ui);
+                if app.show_left_sidebar {
+                    app.render_left_sidebar(ui);
+                }
+                app.render_right_chat_pane(ui);
+                app.render_center_document(ui);
+            });
+            out.textures_delta.clear();
+
+            let after_scroll = app.last_chat_pane_metrics.unwrap();
+            assert!(
+                after_scroll.scroll_offset_y < initial_offset,
+                "window {window_size:?}: scrolling up should reduce scroll offset (before={initial_offset}, after={})",
+                after_scroll.scroll_offset_y,
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_prompt_caps_height_so_send_button_never_disappears() {
+        let mut app = app_with_long_conversation_and_commands();
+        app.prompt_input = (1..=30)
+            .map(|i| format!("Line {i} of a very long prompt drafted by the user"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 680.0),
+            )),
+            ..Default::default()
+        };
+
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                app.render_top_bar(ui);
+                app.render_right_chat_pane(ui);
+                app.render_center_document(ui);
+            });
+            out.textures_delta.clear();
+        }
+
+        let metrics = app.last_chat_pane_metrics.unwrap();
+        assert!(
+            metrics.prompt_rect.height() <= 125.0,
+            "multiline prompt scroll area should cap its height (got {})",
+            metrics.prompt_rect.height(),
+        );
+        assert!(
+            metrics.send_button_rect.max.y <= metrics.panel_rect.max.y + 0.5,
+            "Send button ({}) must stay inside chat panel ({}) even with a 30-line prompt",
+            metrics.send_button_rect.max.y,
+            metrics.panel_rect.max.y,
+        );
+        assert!(
+            metrics.scroll_inner_rect.height() >= 120.0,
+            "chat history viewport ({}) must remain scrollable even with a 30-line prompt",
+            metrics.scroll_inner_rect.height(),
+        );
     }
 }
