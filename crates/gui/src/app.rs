@@ -2381,8 +2381,13 @@ impl PresenterApp {
                         for item in &outline {
                             let indent = "  ".repeat(item.level.saturating_sub(1) as usize);
                             let label = format!("{indent}{} (p.{})", item.title, item.page);
+                            let hover_label = label.clone();
                             if ui
-                                .selectable_label(current_page == item.page, label)
+                                .add(
+                                    egui::Button::selectable(current_page == item.page, label)
+                                        .truncate(),
+                                )
+                                .on_hover_text(hover_label)
                                 .clicked()
                             {
                                 self.navigate_to_page(&doc_id, item.page, false);
@@ -2402,11 +2407,11 @@ impl PresenterApp {
                         ui.strong("Search Hits");
                         for (idx, hit) in hits.iter().enumerate() {
                             let selected = active_hit == Some(idx);
+                            let hit_label = format!("p.{}: {}", hit.page, hit.snippet);
+                            let hover_hit = hit_label.clone();
                             if ui
-                                .selectable_label(
-                                    selected,
-                                    format!("p.{}: {}", hit.page, hit.snippet),
-                                )
+                                .add(egui::Button::selectable(selected, hit_label).truncate())
+                                .on_hover_text(hover_hit)
                                 .clicked()
                             {
                                 if let Some(doc) = self.doc_by_id_mut(&doc_id) {
@@ -2579,7 +2584,7 @@ impl PresenterApp {
                             );
                         }
                     } else if let Some(render) = &doc.rendered_page {
-                        render_text_page(ui, &render.text);
+                        render_text_page(ui, &render.text, doc.dpi);
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.label(format!("Rendering {}...", doc.info.title));
@@ -2665,20 +2670,16 @@ impl PresenterApp {
                         },
                     );
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("Doc: {active_doc_label}"))
-                            .small()
-                            .strong(),
-                    );
-                    if let Some(other_title) = &active_turn_other_doc {
-                        ui.label(
-                            RichText::new(format!("· busy on {other_title}"))
-                                .small()
-                                .italics(),
-                        );
+                let doc_banner = match &active_turn_other_doc {
+                    Some(other_title) => {
+                        format!("Doc: {active_doc_label} · busy on {other_title}")
                     }
-                });
+                    None => format!("Doc: {active_doc_label}"),
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(&doc_banner).small().strong()).truncate(),
+                )
+                .on_hover_text(&doc_banner);
                 ui.separator();
 
                 let chat_scroll_id = self
@@ -2822,12 +2823,20 @@ impl PresenterApp {
                         _ => "All open docs".to_string(),
                     };
                     ui.add_enabled_ui(open_doc_count > 1, |ui| {
-                        ui.selectable_value(
-                            &mut self.context_scope,
-                            ContextScope::AllOpenDocuments,
-                            RichText::new(all_label).small(),
-                        )
-                        .on_hover_text("Interrogate all open documents in the current expert area");
+                        let resp = ui
+                            .add(
+                                egui::Button::selectable(
+                                    self.context_scope == ContextScope::AllOpenDocuments,
+                                    RichText::new(&all_label).small(),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(
+                                "Interrogate all open documents in the current expert area",
+                            );
+                        if resp.clicked() {
+                            self.context_scope = ContextScope::AllOpenDocuments;
+                        }
                     });
                 });
 
@@ -3480,60 +3489,84 @@ enum TextBlock {
 /// with light structure instead of a monospace wall of text: headings keep
 /// their size, paragraphs wrap at the viewport, and everything stays
 /// selectable so copying still works.
-fn render_text_page(ui: &mut egui::Ui, text: &str) {
+fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32) {
     if text.trim().is_empty() {
         ui.label(RichText::new("(blank page)").italics().weak());
         return;
     }
 
-    for block in split_text_blocks(text) {
-        match block {
-            TextBlock::Heading { level, text } => {
-                let size = match level {
-                    1 => 24.0,
-                    2 => 20.0,
-                    3 => 17.0,
-                    _ => 15.0,
-                };
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(RichText::new(text).strong().size(size))
-                        .selectable(true)
-                        .wrap(),
-                );
-                ui.add_space(2.0);
-            }
-            TextBlock::Rule => {
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-            }
-            TextBlock::Paragraph(text) => {
-                ui.add(
-                    egui::Label::new(RichText::new(text))
-                        .selectable(true)
-                        .wrap(),
-                );
-                ui.add_space(8.0);
-            }
-            TextBlock::List(items) => {
-                for item in items {
-                    ui.add(
-                        egui::Label::new(RichText::new(item))
-                            .selectable(true)
-                            .wrap(),
-                    );
-                }
-                ui.add_space(8.0);
-            }
-            TextBlock::Lines(lines) => {
-                for line in lines {
-                    ui.add(egui::Label::new(RichText::new(line).monospace()).selectable(true));
-                }
-                ui.add_space(8.0);
-            }
+    let scale = (dpi.clamp(60, 240) as f32) / 120.0;
+    let body_size = 14.0 * scale;
+    let mono_size = 13.0 * scale;
+    let page_width = (620.0 * scale).min(ui.available_width()).max(200.0);
+    let side_pad = ((ui.available_width() - page_width) * 0.5).max(0.0);
+
+    ui.horizontal(|ui| {
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
         }
-    }
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(
+                (24.0 * scale).round() as i8,
+                (18.0 * scale).round() as i8,
+            ))
+            .show(ui, |ui| {
+                ui.set_max_width(page_width);
+                for block in split_text_blocks(text) {
+                    match block {
+                        TextBlock::Heading { level, text } => {
+                            let size = match level {
+                                1 => 24.0,
+                                2 => 20.0,
+                                3 => 17.0,
+                                _ => 15.0,
+                            } * scale;
+                            ui.add_space(6.0 * scale);
+                            ui.add(
+                                egui::Label::new(RichText::new(text).strong().size(size))
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                            ui.add_space(2.0 * scale);
+                        }
+                        TextBlock::Rule => {
+                            ui.add_space(4.0 * scale);
+                            ui.separator();
+                            ui.add_space(4.0 * scale);
+                        }
+                        TextBlock::Paragraph(text) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(text).size(body_size))
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                            ui.add_space(8.0 * scale);
+                        }
+                        TextBlock::List(items) => {
+                            for item in items {
+                                ui.add(
+                                    egui::Label::new(RichText::new(item).size(body_size))
+                                        .selectable(true)
+                                        .wrap(),
+                                );
+                            }
+                            ui.add_space(8.0 * scale);
+                        }
+                        TextBlock::Lines(lines) => {
+                            for line in lines {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).monospace().size(mono_size),
+                                    )
+                                    .selectable(true),
+                                );
+                            }
+                            ui.add_space(8.0 * scale);
+                        }
+                    }
+                }
+            });
+    });
 }
 
 /// Split a text page into blank-line-separated blocks with light structure.
@@ -5418,6 +5451,168 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
                 app.render_right_chat_pane(ui);
             });
             assert_width_sticks(&widths, chosen, "chat panel");
+        }
+    }
+
+    #[test]
+    fn chat_panel_width_sticks_with_full_acp_session_and_all_panels() {
+        use sqwakvox_acp::event::{
+            CommandView, ConfigOptionChoiceView, CostView, LocationView, ModeView, ModesView,
+            PlanEntryView, SubagentView, UsageView,
+        };
+        for chosen in [500.0, 390.0, 300.0, 240.0] {
+            let mut app = app_with_long_content();
+            app.open_docs.push(OpenDocument::new(
+                DocInfo {
+                    doc_id: DocId::new("doc-second"),
+                    path: PathBuf::from(
+                        "/home/user/expert_area_with_long_name/second-very-long-document-title.pdf",
+                    ),
+                    title: "Second Very Long Document Title With Spaces And Words.pdf".to_string(),
+                    page_count: 20,
+                    mime_type: "application/pdf".to_string(),
+                    outline: Vec::new(),
+                    source_url: None,
+                },
+                120,
+                1,
+            ));
+            app.turn_active = true;
+            app.active_turn_doc_id = Some(DocId::new("doc-second"));
+            app.acp_status =
+                "Session: Very Long Session Title From Real Agent That Exceeds Width".to_string();
+            app.commands = vec![
+                CommandView {
+                    name: "help".to_string(),
+                    description: "Show help".to_string(),
+                },
+                CommandView {
+                    name: "key".to_string(),
+                    description: "Set key".to_string(),
+                },
+                CommandView {
+                    name: "docs".to_string(),
+                    description: "Sync docs".to_string(),
+                },
+                CommandView {
+                    name: "compact".to_string(),
+                    description: "Compact context".to_string(),
+                },
+            ];
+            app.modes = Some(ModesView {
+                current_mode_id: "default-super-long-mode-identifier".to_string(),
+                available: vec![ModeView {
+                    id: "default-super-long-mode-identifier".to_string(),
+                    name: "Default".to_string(),
+                    description: None,
+                }],
+            });
+            app.open_docs[0].info.outline = vec![sqwakvox_doc::OutlineItem {
+                title: "Extremely Long Outline Section Title That Should Truncate Cleanly"
+                    .to_string(),
+                page: 1,
+                level: 1,
+            }];
+            app.open_docs[0].search_hits = vec![sqwakvox_doc::SearchHit {
+                page: 2,
+                snippet: "Very long search hit snippet without breaks_0123456789_0123456789"
+                    .to_string(),
+                rects: Vec::new(),
+            }];
+            app.config_options = vec![
+                ConfigOptionView {
+                    id: "model".to_string(),
+                    name: "Model".to_string(),
+                    description: None,
+                    category: None,
+                    kind: ConfigOptionKindView::Select {
+                        current_value: "claude-sonnet-4-20250514-very-long-model-name".to_string(),
+                        options: vec![ConfigOptionChoiceView {
+                            id: "claude-sonnet-4-20250514-very-long-model-name".to_string(),
+                            name: "Claude Sonnet 4 (very long model display name)".to_string(),
+                            description: None,
+                            group: None,
+                        }],
+                    },
+                },
+                ConfigOptionView {
+                    id: "domain".to_string(),
+                    name: "Expert Area".to_string(),
+                    description: None,
+                    category: Some("mode".to_string()),
+                    kind: ConfigOptionKindView::Select {
+                        current_value: "long-expert-area".to_string(),
+                        options: vec![ConfigOptionChoiceView {
+                            id: "long-expert-area".to_string(),
+                            name: "Extremely Long Expert Area Display Name".to_string(),
+                            description: None,
+                            group: None,
+                        }],
+                    },
+                },
+            ];
+            app.usage = Some(UsageView {
+                used: 123456,
+                size: 200000,
+                cost: Some(CostView {
+                    amount: 0.1234,
+                    currency: "USD".to_string(),
+                }),
+            });
+            app.plan = vec![PlanEntryView {
+                content: "Investigate a very long plan entry that spans across the sidebar"
+                    .to_string(),
+                priority: "high".to_string(),
+                status: "in_progress".to_string(),
+            }];
+            app.subagents = vec![SubagentView {
+                session_id: "subagent-1234567890".to_string(),
+                title: Some("Very Long Subagent Title".to_string()),
+                description: Some("Doing lots of work".to_string()),
+                state: "running".to_string(),
+                cwd: None,
+                can_cancel: true,
+            }];
+            app.open_docs[0].chat.push(ChatItem::Thought(
+                "Thinking about /home/user/very/long/path/without/spaces/to/a/document.pdf"
+                    .to_string(),
+            ));
+            app.open_docs[0].chat.push(ChatItem::SessionMessage {
+                sender: Some("coordinator-agent".to_string()),
+                recipient: Some("research-worker-1".to_string()),
+                text: "Message with unbroken_identifier_0123456789_0123456789_0123456789".to_string(),
+            });
+            app.open_docs[0]
+                .chat
+                .push(ChatItem::Tool(Box::new(ToolCallView {
+                    tool_call_id: "call-2".to_string(),
+                    title: "Read".to_string(),
+                    kind: "Read".to_string(),
+                    status: "completed".to_string(),
+                    locations: vec![LocationView {
+                        path: PathBuf::from(
+                            "/home/user/very/long/path/without/spaces/to/an-extremely-long-document-title.pdf",
+                        ),
+                        line: Some(42),
+                    }],
+                    content: vec![
+                        "Tool output with unbroken_identifier_that_is_extremely_long_0123456789abcdef"
+                            .to_string(),
+                    ],
+                    ..Default::default()
+                })));
+
+            let widths = persisted_panel_widths("chat_pane", chosen, &mut app, |app, ui| {
+                app.render_top_bar(ui);
+                if app.show_left_sidebar {
+                    app.render_left_sidebar(ui);
+                }
+                if app.show_chat_pane {
+                    app.render_right_chat_pane(ui);
+                }
+                app.render_center_document(ui);
+            });
+            assert_width_sticks(&widths, chosen, "chat panel with full acp session");
         }
     }
 

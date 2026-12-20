@@ -34,6 +34,7 @@ use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 
 pub mod web;
+mod epub_render;
 
 /// Maximum number of rendered pages kept in memory per document.
 const PAGE_CACHE_LIMIT: usize = 24;
@@ -188,6 +189,7 @@ pub type DocResult<T> = Result<T, DocError>;
 struct Document {
     info: DocInfo,
     kind: DocKind,
+    render_path: PathBuf,
     current_page: u32,
     text_pages: Vec<String>,
     page_cache: HashMap<(u32, u32), PageRender>,
@@ -312,7 +314,7 @@ impl DocumentEngine {
         self.next_id += 1;
         let doc_id = DocId(format!("doc-{}", self.next_id));
 
-        let (title, page_count, outline, text_pages) = match kind {
+        let (kind, render_path, title, page_count, outline, text_pages) = match kind {
             DocKind::Pdf => {
                 let page_count = pdf_page_count(&canonical)?;
                 let title = canonical
@@ -320,25 +322,50 @@ impl DocumentEngine {
                     .and_then(|value| value.to_str())
                     .unwrap_or("document")
                     .to_string();
-                (title, page_count, Vec::new(), Vec::new())
+                (kind, canonical.clone(), title, page_count, Vec::new(), Vec::new())
             }
             DocKind::Text => {
                 let body = read_text(&canonical)?;
                 let (text_pages, outline) = paginate_text(&body);
                 let title = text_title(&body).unwrap_or_else(|| file_stem_title(&canonical));
                 let page_count = text_pages.len().max(1) as u32;
-                (title, page_count, outline, text_pages)
+                (kind, canonical.clone(), title, page_count, outline, text_pages)
             }
-            DocKind::Html => load_html(&canonical)?,
-            DocKind::Epub => load_epub(&canonical)?,
+            DocKind::Html => {
+                let (title, page_count, outline, text_pages) = load_html(&canonical)?;
+                (kind, canonical.clone(), title, page_count, outline, text_pages)
+            }
+            DocKind::Epub => {
+                let fallback_title = epub::doc::EpubDoc::new(&canonical)
+                    .ok()
+                    .and_then(|e| e.get_title())
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| file_stem_title(&canonical));
+                if let Some(rendered) =
+                    epub_render::render_epub_to_pdf(&canonical, &fallback_title, pdf_page_count)
+                {
+                    (
+                        DocKind::Pdf,
+                        rendered.pdf_path,
+                        rendered.title,
+                        rendered.page_count,
+                        rendered.outline,
+                        Vec::new(),
+                    )
+                } else {
+                    let (title, page_count, outline, text_pages) = load_epub(&canonical)?;
+                    (kind, canonical.clone(), title, page_count, outline, text_pages)
+                }
+            }
         };
 
-        let mime_type = match kind {
-            DocKind::Pdf => "application/pdf",
-            DocKind::Epub => "application/epub+zip",
-            DocKind::Html => "text/html",
-            DocKind::Text if extension == "md" || extension == "markdown" => "text/markdown",
-            DocKind::Text => "text/plain",
+        let mime_type = match extension.as_str() {
+            "epub" => "application/epub+zip",
+            "html" | "htm" | "xhtml" => "text/html",
+            "md" | "markdown" => "text/markdown",
+            _ if kind == DocKind::Pdf => "application/pdf",
+            _ => "text/plain",
         }
         .to_string();
 
@@ -357,6 +384,7 @@ impl DocumentEngine {
             Document {
                 info: info.clone(),
                 kind,
+                render_path,
                 current_page: 1,
                 text_pages,
                 page_cache: HashMap::new(),
@@ -409,7 +437,7 @@ impl DocumentEngine {
 
         let mut render = match doc.kind {
             DocKind::Pdf => {
-                let png = pdf_render(&doc.info.path, page, dpi)?;
+                let png = pdf_render(&doc.render_path, page, dpi)?;
                 let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
                     .map_err(|error| DocError::Message(format!("invalid PNG: {error}")))?
                     .to_rgba8();
@@ -1098,7 +1126,7 @@ fn doc_page_text(doc: &mut Document, page: u32) -> DocResult<String> {
     if let Some(text) = doc.text_pages.get(page as usize - 1) {
         return Ok(text.clone());
     }
-    let text = pdf_page_text(&doc.info.path, page)?;
+    let text = pdf_page_text(&doc.render_path, page)?;
     if doc.text_pages.len() < page as usize {
         doc.text_pages.resize(page as usize, String::new());
     }

@@ -153,9 +153,36 @@ pub fn fetch(url: &str) -> DocResult<FetchedPage> {
 /// attempt failed, in which case the caller keeps the plain-text HTML
 /// rendering.
 pub fn render(url: &str, body_path: &Path) -> Option<PathBuf> {
+    let dir = cache_dir().ok()?;
+    let pdf = dir.join(format!("{}.pdf", cache_key(url)));
+    let targets = [url.to_string(), file_url(body_path)];
+    render_targets_to_pdf(&targets, &pdf, &dir)
+}
+
+/// Render a local HTML file to `pdf_path` with a headless browser.
+///
+/// Returns `Some(pdf_path)` on success when Poppler tools are also available.
+pub(crate) fn render_local_html_to_pdf(html_path: &Path, pdf_path: &Path) -> Option<PathBuf> {
+    let scratch_dir = pdf_path.parent()?;
+    fs::create_dir_all(scratch_dir).ok()?;
+    let targets = [file_url(html_path)];
+    render_targets_to_pdf(&targets, pdf_path, scratch_dir)
+}
+
+fn file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let encoded = raw
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    format!("file://{encoded}")
+}
+
+fn render_targets_to_pdf(targets: &[String], pdf: &Path, scratch_dir: &Path) -> Option<PathBuf> {
     let browser = find_browser()?;
     // The PDF is only useful when Poppler can read it back for page counts,
-    // page images, and text; without those tools keep the HTML instead.
+    // page images, and text; without those tools keep the fallback instead.
     let path_value = std::env::var("PATH").unwrap_or_default();
     if !["pdfinfo", "pdftocairo", "pdftotext"]
         .iter()
@@ -163,28 +190,25 @@ pub fn render(url: &str, body_path: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let dir = cache_dir().ok()?;
-    let pdf = dir.join(format!("{}.pdf", cache_key(url)));
-    let _ = fs::remove_file(&pdf);
+    let _ = fs::remove_file(pdf);
 
-    let local_target = format!("file://{}", body_path.display());
-    for (index, target) in [url.to_string(), local_target].into_iter().enumerate() {
+    for (index, target) in targets.iter().enumerate() {
         // The sandbox is preferred; `--no-sandbox` is only retried when the
         // browser complains about it (containers without user namespaces).
         for no_sandbox in [false, true] {
-            let profile = dir.join(format!(
+            let profile = scratch_dir.join(format!(
                 "profile-{}-{index}-{}",
                 std::process::id(),
                 u8::from(no_sandbox)
             ));
             let _ = fs::remove_dir_all(&profile);
-            let args = browser_args(&pdf, &profile, &target, no_sandbox);
+            let args = browser_args(pdf, &profile, target, no_sandbox);
             let (ok, stderr) = run(&browser, &args, Duration::from_secs(RENDER_TIMEOUT_SECS));
             let _ = fs::remove_dir_all(&profile);
-            if ok && pdf_is_valid(&pdf) {
-                return Some(pdf);
+            if ok && pdf_is_valid(pdf) {
+                return Some(pdf.to_path_buf());
             }
-            let _ = fs::remove_file(&pdf);
+            let _ = fs::remove_file(pdf);
             if !stderr.to_ascii_lowercase().contains("sandbox") {
                 break;
             }
@@ -334,7 +358,7 @@ fn run(program: &Path, args: &[OsString], limit: Duration) -> (bool, String) {
     }
 }
 
-fn pdf_is_valid(path: &Path) -> bool {
+pub(crate) fn pdf_is_valid(path: &Path) -> bool {
     match fs::read(path) {
         Ok(bytes) => bytes.len() > 64 && bytes.starts_with(b"%PDF-"),
         Err(_) => false,
