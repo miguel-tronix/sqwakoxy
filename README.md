@@ -34,6 +34,11 @@ page, domain, model, and provider key are all visible in the top bar.*
 
 - **Document canvas** — load, seek, and page through documents rendered by Sqwakvox,
   with outline navigation and page/zoom controls.
+- **Web pages** — type an `http(s)` address in the top-bar address bar (or pass it
+  on the command line) to open a web page as a document. Pages are rendered for
+  real with a headless Chromium-family browser — falling back to the plain-text
+  HTML reader when no browser is installed — and the source URL is passed to the
+  connected agent with every prompt.
 - **Chat and prompting** — send `session/prompt` turns with the active document page
   and selection as context, and stream replies back into the chat pane.
 - **Tool-call and permission dialogs** — review the agent's tool calls and approve or
@@ -55,6 +60,10 @@ page, domain, model, and provider key are all visible in the top bar.*
 - A Sqwakvox checkout with the `sqwakvox-acp` agent (see
   [README-SQWAKVOX.md](README-SQWAKVOX.md)), or the bundled mock agent for UI
   development.
+- For web pages: `curl` (or `wget`) to fetch them, and a Chromium-family browser
+  (`chromium`, `google-chrome`, …) plus Poppler (`pdfinfo`, `pdftocairo`,
+  `pdftotext`) to turn the render into pages. Without a browser the page is
+  still opened, as plain text.
 
 ## Workspace layout
 
@@ -77,6 +86,23 @@ You can also open a document directly:
 ```bash
 cargo run -p sqwakvox-gui -- /path/to/document.pdf
 ```
+
+### Open a web page
+
+Enter an address in the top-bar field and press **Load** (or pass it as an
+argument):
+
+```bash
+cargo run -p sqwakvox-gui -- https://example.com/docs
+```
+
+Bare addresses such as `example.com/docs` get an `https://` scheme. The page is
+fetched with `curl`, rendered to pages by headless Chromium, and cached under
+`~/.cache/sqwakvox/web/` so both sides can read the same copy. The source URL is
+attached to every `session/prompt` as presenter context (prefix text, `_meta._document.url`,
+and a resource link), so the connected agent always knows which page is on
+screen — and pages the agent opens from its own `/docs` listing are opened here
+too.
 
 ### Connect a real Sqwakvox agent
 
