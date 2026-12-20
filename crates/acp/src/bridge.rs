@@ -38,10 +38,13 @@ use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::convert;
+use crate::doc::{
+    CloseParams, GetTextParams, LoadParams, SearchParams, SeekParams, ViewPageParams,
+};
 use crate::event::{
     AcpCommand, AcpEvent, AgentCapabilitiesView, AgentConfig, AgentInfo, ConfigOptionValue,
-    ElicitationDecision, ElicitationRequestView, PermissionOptionView, PermissionRequestView,
-    PromptContext, SubagentView, UiUpdate,
+    DocRequest, ElicitationDecision, ElicitationRequestView, PermissionOptionView,
+    PermissionRequestView, PromptContext, SubagentView, UiUpdate,
 };
 use crate::fs_guard;
 use crate::terminal::TerminalManager;
@@ -161,6 +164,7 @@ struct Shared {
     terminals: Arc<TerminalManager>,
     pending_permissions: Mutex<HashMap<u64, oneshot::Sender<Option<String>>>>,
     pending_elicitations: Mutex<HashMap<u64, oneshot::Sender<ElicitationDecision>>>,
+    pending_doc_requests: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     subagents: Mutex<HashMap<String, SubagentView>>,
     next_request_id: AtomicU64,
 }
@@ -185,6 +189,7 @@ impl Shared {
             terminals: Arc::new(TerminalManager::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_elicitations: Mutex::new(HashMap::new()),
+            pending_doc_requests: Mutex::new(HashMap::new()),
             subagents: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
         }
@@ -246,6 +251,12 @@ async fn run_bridge(
     let release_terminal_shared = Arc::clone(&shared);
     let notification_shared = Arc::clone(&shared);
     let elicitation_shared = Arc::clone(&shared);
+    let doc_load_shared = Arc::clone(&shared);
+    let doc_close_shared = Arc::clone(&shared);
+    let doc_seek_shared = Arc::clone(&shared);
+    let doc_view_page_shared = Arc::clone(&shared);
+    let doc_get_text_shared = Arc::clone(&shared);
+    let doc_search_shared = Arc::clone(&shared);
 
     let result = Client
         .v1()
@@ -389,6 +400,57 @@ async fn run_bridge(
                         responder.respond_with_error(Error::invalid_params().data(message))
                     }
                 }
+            },
+            on_receive_request!(),
+        )
+        // `_doc/*`: the presenter answers these on the GUI thread, so each
+        // handler forwards the request through the event channel and waits for
+        // the GUI's reply (bounded by a timeout so a dead GUI cannot hang the
+        // agent forever).
+        .on_receive_request(
+            async move |request: LoadParams, responder, _connection| {
+                forward_doc_request(&doc_load_shared, DocRequest::Load(request), responder).await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: CloseParams, responder, _connection| {
+                forward_doc_request(&doc_close_shared, DocRequest::Close(request), responder).await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SeekParams, responder, _connection| {
+                forward_doc_request(&doc_seek_shared, DocRequest::Seek(request), responder).await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ViewPageParams, responder, _connection| {
+                forward_doc_request(
+                    &doc_view_page_shared,
+                    DocRequest::ViewPage(request),
+                    responder,
+                )
+                .await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: GetTextParams, responder, _connection| {
+                forward_doc_request(
+                    &doc_get_text_shared,
+                    DocRequest::GetText(request),
+                    responder,
+                )
+                .await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SearchParams, responder, _connection| {
+                forward_doc_request(&doc_search_shared, DocRequest::Search(request), responder)
+                    .await
             },
             on_receive_request!(),
         )
@@ -630,8 +692,24 @@ async fn run_connection(
                     let _ = sender.send(decision);
                 }
             }
+            AcpCommand::RespondDocRequest { request_id, result } => {
+                if let Some(sender) = shared
+                    .pending_doc_requests
+                    .lock()
+                    .unwrap()
+                    .remove(&request_id)
+                {
+                    let _ = sender.send(result);
+                }
+            }
             AcpCommand::Shutdown => break,
         }
+    }
+
+    // Let any `_doc/*` handler still waiting on the GUI fail fast instead of
+    // holding its timeout.
+    for (_, sender) in shared.pending_doc_requests.lock().unwrap().drain() {
+        let _ = sender.send(Err("presenter shut down".to_string()));
     }
 
     Ok(())
@@ -710,6 +788,58 @@ async fn handle_elicitation_request(
         ElicitationDecision::Cancel => ElicitationAction::Cancel,
     };
     responder.respond(CreateElicitationResponse::new(action))
+}
+
+/// How long the GUI gets to answer a `_doc/*` request before the agent is
+/// told the presenter timed out.
+const DOC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Forward a `_doc/*` request to the GUI thread and answer the agent with
+/// whatever the presenter replies.
+///
+/// The GUI responds through [`AcpCommand::RespondDocRequest`]; the reply is
+/// converted into the typed response the request's handler promised.
+async fn forward_doc_request<R>(
+    shared: &Shared,
+    request: DocRequest,
+    responder: agent_client_protocol::v1::Responder<R>,
+) -> Result<(), Error>
+where
+    R: agent_client_protocol::JsonRpcResponse + serde::de::DeserializeOwned,
+{
+    let request_id = shared.next_id();
+    let (sender, receiver) = oneshot::channel();
+    shared
+        .pending_doc_requests
+        .lock()
+        .unwrap()
+        .insert(request_id, sender);
+    shared.emit(AcpEvent::DocRequest {
+        request_id,
+        request,
+    });
+
+    let result = match tokio::time::timeout(DOC_REQUEST_TIMEOUT, receiver).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("presenter closed before answering".to_string()),
+        Err(_) => Err("presenter did not answer in time".to_string()),
+    };
+    shared
+        .pending_doc_requests
+        .lock()
+        .unwrap()
+        .remove(&request_id);
+
+    match result {
+        Ok(value) => match serde_json::from_value::<R>(value) {
+            Ok(response) => responder.respond(response),
+            Err(error) => responder.respond_with_error(
+                Error::invalid_params()
+                    .data(format!("presenter returned an invalid response: {error}")),
+            ),
+        },
+        Err(message) => responder.respond_with_error(Error::internal_error().data(message)),
+    }
 }
 
 fn content_value(value: Value) -> Option<ElicitationContentValue> {

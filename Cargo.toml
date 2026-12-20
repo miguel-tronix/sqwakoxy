@@ -27,6 +27,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 agent-client-protocol = { version = "5.6.1", features = ["process", "stdio"] }
 
+base64 = "0.23"
+
 sqwakvox-doc = { path = "crates/doc" }
 sqwakvox-acp = { path = "crates/acp" }
 

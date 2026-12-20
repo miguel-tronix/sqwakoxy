@@ -7,11 +7,13 @@ use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use serde_json::Value;
+use sqwakvox_acp::doc as acp_doc;
 use sqwakvox_acp::{
     AcpClient, AcpCommand, AcpEvent, AgentConfig, CommandView, ConfigOptionKindView,
-    ConfigOptionValue, ConfigOptionView, ContextScope, DocumentContextRef, ElicitationDecision,
-    ElicitationFieldKind, ElicitationRequestView, ModesView, PermissionRequestView, PlanEntryView,
-    PromptContext, RectView, SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
+    ConfigOptionValue, ConfigOptionView, ContextScope, DocRequest, DocumentContextRef,
+    ElicitationDecision, ElicitationFieldKind, ElicitationRequestView, ModesView,
+    PermissionRequestView, PlanEntryView, PromptContext, RectView, SubagentView,
+    ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,
 };
 use sqwakvox_doc::{
     DocEvent, DocId, DocInfo, DocResponse, DocService, PageFormat, PageRender, SearchHit,
@@ -165,6 +167,27 @@ struct PendingLoad {
     quiet_on_error: bool,
 }
 
+/// A `_doc/*` request from the agent that waits for the document worker.
+///
+/// The key is the [`next_request_id`] handed to [`DocService`]; once the
+/// matching [`DocEvent`] arrives the reply goes back to the bridge through
+/// [`PresenterApp::respond_doc_request`].
+#[derive(Clone, Debug)]
+enum PendingDocReply {
+    /// `_doc/load`: possibly several requests piggy-back on one load.
+    Load { acp_ids: Vec<u64> },
+    /// `_doc/view_page`: needs the rendered page (and remembers the format
+    /// the agent asked for).
+    ViewPage {
+        acp_id: u64,
+        format: acp_doc::PageFormat,
+    },
+    /// `_doc/get_text`: needs the extracted pages.
+    GetText { acp_id: u64 },
+    /// `_doc/search`: needs the hits (a pure read: the canvas is left alone).
+    Search { acp_id: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AgentDocEntry {
     index: usize,
@@ -215,6 +238,13 @@ pub struct PresenterApp {
     doc_status: String,
     pending_loads: HashMap<u64, PendingLoad>,
     pending_searches: HashMap<u64, DocId>,
+    /// `_doc/*` requests waiting on the document worker (keyed by DocService
+    /// request id).
+    pending_doc_replies: HashMap<u64, PendingDocReply>,
+    /// Replies handed to [`PresenterApp::respond_doc_request`], kept in tests
+    /// so the `_doc/*` flow can be asserted without a live ACP connection.
+    #[cfg(test)]
+    doc_replies: Vec<(u64, Result<Value, String>)>,
     locally_closed_paths: HashSet<PathBuf>,
     /// Address bar contents: the URL last typed or opened.
     url_input: String,
@@ -286,6 +316,9 @@ impl PresenterApp {
             doc_status: "No document loaded".to_string(),
             pending_loads: HashMap::new(),
             pending_searches: HashMap::new(),
+            pending_doc_replies: HashMap::new(),
+            #[cfg(test)]
+            doc_replies: Vec::new(),
             locally_closed_paths: HashSet::new(),
             url_input: String::new(),
             agent_command: default_agent,
@@ -599,7 +632,9 @@ impl PresenterApp {
         });
     }
 
-    fn load_document_with_options(&mut self, pending: PendingLoad) {
+    /// Queue a document load and return its [`DocService`] request id so a
+    /// waiting `_doc/load` reply can be attached to it.
+    fn load_document_with_options(&mut self, pending: PendingLoad) -> u64 {
         if !pending.quiet_on_error {
             self.doc_status = format!("Loading {}...", pending.path.display());
         }
@@ -607,6 +642,7 @@ impl PresenterApp {
         let path = pending.path.clone();
         self.pending_loads.insert(request_id, pending);
         self.doc_service.load(request_id, path);
+        request_id
     }
 
     fn queue_sync_open(&mut self, path: PathBuf) {
@@ -905,7 +941,222 @@ impl PresenterApp {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // `_doc/*` requests forwarded by the ACP bridge
+    // -----------------------------------------------------------------------
+
+    /// Fulfil a `_doc/*` request from the connected agent.
+    ///
+    /// Reads that need the document worker (`view_page`, `get_text`,
+    /// `search`) and fresh loads reply once the matching [`DocEvent`] arrives;
+    /// seek, close and loads that are already open answer immediately.
+    fn handle_doc_request(&mut self, request_id: u64, request: DocRequest) {
+        let immediate = match request {
+            DocRequest::Load(params) => self.start_doc_load(request_id, params),
+            DocRequest::Close(params) => Some(self.close_doc_for_agent(params)),
+            DocRequest::Seek(params) => Some(self.seek_doc_for_agent(params)),
+            DocRequest::ViewPage(params) => self.start_doc_view_page(request_id, params),
+            DocRequest::GetText(params) => self.start_doc_get_text(request_id, params),
+            DocRequest::Search(params) => self.start_doc_search(request_id, params),
+        };
+        if let Some(result) = immediate {
+            self.respond_doc_request(request_id, result);
+        }
+    }
+
+    /// Hand a `_doc/*` result back to the ACP bridge.
+    fn respond_doc_request(&mut self, request_id: u64, result: Result<Value, String>) {
+        #[cfg(test)]
+        self.doc_replies.push((request_id, result.clone()));
+        if let Some(client) = &self.acp {
+            client.send(AcpCommand::RespondDocRequest { request_id, result });
+        }
+    }
+
+    /// `_doc/load`: open the document (deduplicating by path or URL) and reply
+    /// once the worker has it, or immediately when it is already open.
+    fn start_doc_load(
+        &mut self,
+        request_id: u64,
+        params: acp_doc::LoadParams,
+    ) -> Option<Result<Value, String>> {
+        let Some(path) = parse_local_doc_path(&params.path) else {
+            return Some(Err(format!("invalid document path: {}", params.path)));
+        };
+        if let Some(existing_id) = self.find_doc_by_path(&path) {
+            self.activate_document(&existing_id, false);
+            return Some(self.doc_load_result(&existing_id));
+        }
+        let canon = canonical_or_raw(&path);
+        if let Some((pending_id, _)) = self
+            .pending_loads
+            .iter()
+            .find(|(_, pending)| canonical_or_raw(&pending.path) == canon)
+        {
+            // A load of the same path is already in flight; piggy-back on it.
+            let pending_id = *pending_id;
+            match self.pending_doc_replies.entry(pending_id) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if let PendingDocReply::Load { acp_ids } = entry.get_mut() {
+                        acp_ids.push(request_id);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(PendingDocReply::Load {
+                        acp_ids: vec![request_id],
+                    });
+                }
+            }
+            return None;
+        }
+        let pending_id = self.load_document_with_options(PendingLoad {
+            path,
+            sync_to_agent: false,
+            activate: true,
+            initial_page: 1,
+            initial_highlight: None,
+            initial_loaded_range: None,
+            quiet_on_error: false,
+        });
+        self.pending_doc_replies.insert(
+            pending_id,
+            PendingDocReply::Load {
+                acp_ids: vec![request_id],
+            },
+        );
+        None
+    }
+
+    /// Build the `_doc/load` answer for an open document.
+    fn doc_load_result(&self, doc_id: &DocId) -> Result<Value, String> {
+        let Some(info) = self.doc_by_id(doc_id).map(|doc| &doc.info) else {
+            return Err("document is no longer open".to_string());
+        };
+        to_json(acp_doc::LoadResult {
+            doc_id: info.doc_id.0.clone(),
+            title: info.title.clone(),
+            page_count: info.page_count,
+            mime_type: info.mime_type.clone(),
+            outline: info
+                .outline
+                .iter()
+                .map(|item| acp_doc::OutlineItem {
+                    title: item.title.clone(),
+                    page: item.page,
+                    level: item.level,
+                })
+                .collect(),
+        })
+    }
+
+    /// `_doc/close`: close the document; an unknown id answers `ok: false`.
+    fn close_doc_for_agent(&mut self, params: acp_doc::CloseParams) -> Result<Value, String> {
+        let doc_id = DocId::new(params.doc_id.as_str());
+        let open = self.doc_by_id(&doc_id).is_some();
+        if open {
+            self.close_document(&doc_id, false);
+        }
+        to_json(acp_doc::CloseResult { ok: open })
+    }
+
+    /// `_doc/seek`: jump the canvas (activating the tab first) to the page.
+    fn seek_doc_for_agent(&mut self, params: acp_doc::SeekParams) -> Result<Value, String> {
+        let doc_id = DocId::new(params.doc_id.as_str());
+        let Some(doc) = self.doc_by_id(&doc_id) else {
+            return Err(format!("unknown docId: {}", params.doc_id));
+        };
+        let page = params.page.clamp(1, doc.info.page_count.max(1));
+        self.activate_document(&doc_id, false);
+        self.seek_and_render(&doc_id, page);
+        if let Some(rect) = params.rect
+            && let Some(doc) = self.doc_by_id_mut(&doc_id)
+        {
+            doc.highlight_rect = Some(RectView {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            });
+        }
+        to_json(acp_doc::SeekResult {
+            current_page: page,
+            rect: params.rect,
+        })
+    }
+
+    /// `_doc/view_page`: ask the worker for one page in the agent's format.
+    fn start_doc_view_page(
+        &mut self,
+        request_id: u64,
+        params: acp_doc::ViewPageParams,
+    ) -> Option<Result<Value, String>> {
+        let doc_id = DocId::new(params.doc_id.as_str());
+        let Some(doc) = self.doc_by_id(&doc_id) else {
+            return Some(Err(format!("unknown docId: {}", params.doc_id)));
+        };
+        let format = params.format.unwrap_or(acp_doc::PageFormat::Png);
+        if format == acp_doc::PageFormat::Svg {
+            return Some(Err(
+                "svg rendering is not supported; request png or rgba".to_string()
+            ));
+        }
+        let page = params.page.clamp(1, doc.info.page_count.max(1));
+        let dpi = params.dpi.unwrap_or(doc.dpi).clamp(36, 300);
+        let service_format = match format {
+            acp_doc::PageFormat::Rgba => PageFormat::Rgba,
+            _ => PageFormat::Png,
+        };
+        let service_id = next_request_id();
+        self.pending_doc_replies.insert(
+            service_id,
+            PendingDocReply::ViewPage {
+                acp_id: request_id,
+                format,
+            },
+        );
+        self.doc_service
+            .view_page(service_id, doc_id, page, dpi, service_format);
+        None
+    }
+
+    /// `_doc/get_text`: extract plain text for the requested page range.
+    fn start_doc_get_text(
+        &mut self,
+        request_id: u64,
+        params: acp_doc::GetTextParams,
+    ) -> Option<Result<Value, String>> {
+        let doc_id = DocId::new(params.doc_id.as_str());
+        if self.doc_by_id(&doc_id).is_none() {
+            return Some(Err(format!("unknown docId: {}", params.doc_id)));
+        }
+        let service_id = next_request_id();
+        self.pending_doc_replies
+            .insert(service_id, PendingDocReply::GetText { acp_id: request_id });
+        self.doc_service
+            .get_text(service_id, doc_id, params.start_page, params.end_page);
+        None
+    }
+
+    /// `_doc/search`: search the document without touching the canvas.
+    fn start_doc_search(
+        &mut self,
+        request_id: u64,
+        params: acp_doc::SearchParams,
+    ) -> Option<Result<Value, String>> {
+        let doc_id = DocId::new(params.doc_id.as_str());
+        if self.doc_by_id(&doc_id).is_none() {
+            return Some(Err(format!("unknown docId: {}", params.doc_id)));
+        }
+        let service_id = next_request_id();
+        self.pending_doc_replies
+            .insert(service_id, PendingDocReply::Search { acp_id: request_id });
+        self.doc_service
+            .search(service_id, doc_id, params.query, params.case_sensitive);
+        None
+    }
+
     fn handle_doc_event(&mut self, event: DocEvent, ctx: Option<&egui::Context>) {
+        let doc_reply = self.pending_doc_replies.remove(&event.request_id);
         match event.result {
             Ok(DocResponse::Loaded(info)) => {
                 let pending = self.pending_loads.remove(&event.request_id);
@@ -939,6 +1190,12 @@ impl PresenterApp {
                             doc.highlight_rect = initial_highlight;
                         }
                     }
+                    if let Some(PendingDocReply::Load { acp_ids }) = doc_reply.clone() {
+                        for acp_id in acp_ids {
+                            let result = self.doc_load_result(&existing_id);
+                            self.respond_doc_request(acp_id, result);
+                        }
+                    }
                     return;
                 }
 
@@ -970,6 +1227,14 @@ impl PresenterApp {
                     self.queue_sync_open(sync_ref);
                     self.pending_sync_page = None;
                 }
+
+                // Answer the agent's `_doc/load` with the freshly opened doc.
+                if let Some(PendingDocReply::Load { acp_ids }) = doc_reply.clone() {
+                    for acp_id in acp_ids {
+                        let result = self.doc_load_result(&doc_id);
+                        self.respond_doc_request(acp_id, result);
+                    }
+                }
             }
             Ok(DocResponse::Closed(doc_id)) => {
                 // Close already removes the document eagerly on UI click; keep
@@ -987,6 +1252,13 @@ impl PresenterApp {
                 }
             }
             Ok(DocResponse::Page(render)) => {
+                // An agent-side `_doc/view_page` is a pure read: answer it and
+                // leave the user's canvas alone.
+                if let Some(PendingDocReply::ViewPage { acp_id, format }) = doc_reply.clone() {
+                    let result = view_page_reply(&render, format);
+                    self.respond_doc_request(acp_id, result);
+                    return;
+                }
                 let doc_id = render.doc_id.clone();
                 let Some(doc) = self.doc_by_id_mut(&doc_id) else {
                     return;
@@ -1014,8 +1286,47 @@ impl PresenterApp {
                 }
                 doc.rendered_page = Some(render);
             }
-            Ok(DocResponse::Text(_)) => {}
+            Ok(DocResponse::Text(pages)) => {
+                // `_doc/get_text` answers with the extracted pages.
+                if let Some(PendingDocReply::GetText { acp_id }) = doc_reply {
+                    let result = to_json(acp_doc::GetTextResult {
+                        pages: pages
+                            .into_iter()
+                            .map(|page| acp_doc::PageText {
+                                page: page.page,
+                                text: page.text,
+                            })
+                            .collect(),
+                    });
+                    self.respond_doc_request(acp_id, result);
+                }
+            }
             Ok(DocResponse::Search(hits)) => {
+                // An agent-side `_doc/search` is a pure read: answer it without
+                // moving the user's canvas or search highlights.
+                if let Some(PendingDocReply::Search { acp_id }) = doc_reply {
+                    let result = to_json(acp_doc::SearchResult {
+                        hits: hits
+                            .iter()
+                            .map(|hit| acp_doc::SearchHit {
+                                page: hit.page,
+                                snippet: hit.snippet.clone(),
+                                rects: hit
+                                    .rects
+                                    .iter()
+                                    .map(|rect| acp_doc::Rect {
+                                        x: rect.x,
+                                        y: rect.y,
+                                        width: rect.width,
+                                        height: rect.height,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    });
+                    self.respond_doc_request(acp_id, result);
+                    return;
+                }
                 let target_id = self
                     .pending_searches
                     .remove(&event.request_id)
@@ -1033,6 +1344,18 @@ impl PresenterApp {
                 }
             }
             Err(error) => {
+                // A failed worker operation fails the agent's request too.
+                if let Some(reply) = doc_reply {
+                    let acp_ids = match reply {
+                        PendingDocReply::Load { acp_ids } => acp_ids,
+                        PendingDocReply::ViewPage { acp_id, .. }
+                        | PendingDocReply::GetText { acp_id }
+                        | PendingDocReply::Search { acp_id } => vec![acp_id],
+                    };
+                    for acp_id in acp_ids {
+                        self.respond_doc_request(acp_id, Err(error.clone()));
+                    }
+                }
                 let pending = self.pending_loads.remove(&event.request_id);
                 self.pending_searches.remove(&event.request_id);
                 let quiet = pending.as_ref().is_some_and(|p| p.quiet_on_error);
@@ -1281,6 +1604,12 @@ impl PresenterApp {
                 }
                 self.pending_elicitations.push(req);
             }
+            AcpEvent::DocRequest {
+                request_id,
+                request,
+            } => {
+                self.handle_doc_request(request_id, request);
+            }
             AcpEvent::Error(error) => {
                 self.turn_chat_mut().push(ChatItem::Notice {
                     severity: "error".to_string(),
@@ -1293,6 +1622,9 @@ impl PresenterApp {
                 self.turn_active = false;
                 self.active_turn_doc_id = None;
                 self.queued_prompts.clear();
+                // The bridge drops its waiting `_doc/*` handlers on shutdown;
+                // forget the ones the GUI will never answer.
+                self.pending_doc_replies.clear();
                 self.acp_status = format!("Disconnected: {reason}");
             }
         }
@@ -2229,12 +2561,7 @@ impl PresenterApp {
                             );
                         }
                     } else if let Some(render) = &doc.rendered_page {
-                        let mut text = render.text.clone();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .desired_width(f32::INFINITY)
-                                .font(egui::TextStyle::Monospace),
-                        );
+                        render_text_page(ui, &render.text);
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.label(format!("Rendering {}...", doc.info.title));
@@ -2871,6 +3198,44 @@ fn parse_numbered_item_prefix(line: &str) -> Option<(usize, &str)> {
     Some((index, trimmed[dot_idx + 2..].trim_start()))
 }
 
+/// Serialize a `_doc/*` result for the ACP bridge.
+fn to_json<T: serde::Serialize>(value: T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Build the `_doc/view_page` answer from a rendered page.
+///
+/// PNG/RGBA requests carry the encoded bytes; text pages (EPUB, HTML, Markdown
+/// and plain text) have no raster, so their extracted text travels instead.
+fn view_page_reply(render: &PageRender, format: acp_doc::PageFormat) -> Result<Value, String> {
+    let mut result = acp_doc::ViewPageResult {
+        page: render.page,
+        width: render.width,
+        height: render.height,
+        image: None,
+        rgba: None,
+        text: None,
+        rects: Vec::new(),
+    };
+    match format {
+        acp_doc::PageFormat::Png | acp_doc::PageFormat::Svg => {
+            result.image = render.png.as_ref().map(|png| base64_encode(png));
+        }
+        acp_doc::PageFormat::Rgba => {
+            result.rgba = render.rgba.as_ref().map(|rgba| base64_encode(rgba));
+        }
+    }
+    if !render.text.is_empty() {
+        result.text = Some(render.text.clone());
+    }
+    to_json(result)
+}
+
 fn parse_local_doc_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3068,6 +3433,229 @@ const UI_ZOOM_FACTOR: f32 = 1.0;
 ///
 /// Mirrors the `36..=300` clamp inside `DocService::view_page` so callers can
 /// recover the DPI that was actually used.
+/// One structural block of an extracted text page.
+enum TextBlock {
+    /// `#`-style heading; `level` is the number of `#` characters (1..=6).
+    Heading { level: u32, text: String },
+    /// A paragraph with its hard-wrapped lines joined, ready to re-wrap.
+    Paragraph(String),
+    /// List items, kept with their original markers (`-`, `1.`, …).
+    List(Vec<String>),
+    /// Preformatted lines (tables, code, ASCII layout): keep every break.
+    Lines(Vec<String>),
+    /// A horizontal rule (`---`, `***`, `___`).
+    Rule,
+}
+
+/// Render extracted document text (plain text, Markdown, HTML and EPUB pages)
+/// with light structure instead of a monospace wall of text: headings keep
+/// their size, paragraphs wrap at the viewport, and everything stays
+/// selectable so copying still works.
+fn render_text_page(ui: &mut egui::Ui, text: &str) {
+    if text.trim().is_empty() {
+        ui.label(RichText::new("(blank page)").italics().weak());
+        return;
+    }
+
+    for block in split_text_blocks(text) {
+        match block {
+            TextBlock::Heading { level, text } => {
+                let size = match level {
+                    1 => 24.0,
+                    2 => 20.0,
+                    3 => 17.0,
+                    _ => 15.0,
+                };
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(text).strong().size(size))
+                        .selectable(true)
+                        .wrap(),
+                );
+                ui.add_space(2.0);
+            }
+            TextBlock::Rule => {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
+            TextBlock::Paragraph(text) => {
+                ui.add(
+                    egui::Label::new(RichText::new(text))
+                        .selectable(true)
+                        .wrap(),
+                );
+                ui.add_space(8.0);
+            }
+            TextBlock::List(items) => {
+                for item in items {
+                    ui.add(
+                        egui::Label::new(RichText::new(item))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                }
+                ui.add_space(8.0);
+            }
+            TextBlock::Lines(lines) => {
+                for line in lines {
+                    ui.add(egui::Label::new(RichText::new(line).monospace()).selectable(true));
+                }
+                ui.add_space(8.0);
+            }
+        }
+    }
+}
+
+/// Split a text page into blank-line-separated blocks with light structure.
+fn split_text_blocks(text: &str) -> Vec<TextBlock> {
+    let mut blocks = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                push_text_block(&mut blocks, std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        push_text_block(&mut blocks, current);
+    }
+    blocks
+}
+
+/// Classify one block, splitting a leading heading off from its body.
+fn push_text_block(blocks: &mut Vec<TextBlock>, lines: Vec<&str>) {
+    if let Some((level, heading)) = heading_line(lines[0]) {
+        blocks.push(TextBlock::Heading {
+            level,
+            text: heading,
+        });
+        if lines.len() > 1 {
+            push_body_block(blocks, &lines[1..]);
+        }
+        return;
+    }
+    push_body_block(blocks, &lines);
+}
+
+fn push_body_block(blocks: &mut Vec<TextBlock>, lines: &[&str]) {
+    if lines.is_empty() {
+        return;
+    }
+    if lines.iter().all(|line| is_rule(line)) {
+        blocks.push(TextBlock::Rule);
+    } else if is_table_block(lines) {
+        blocks.push(TextBlock::Lines(to_owned_lines(lines)));
+    } else if lines.iter().all(|line| is_list_item(line)) {
+        blocks.push(TextBlock::List(to_owned_lines(lines)));
+    } else if lines
+        .iter()
+        .all(|line| line.starts_with("    ") || line.starts_with('\t'))
+    {
+        blocks.push(TextBlock::Lines(
+            lines
+                .iter()
+                .map(|line| line.trim_start_matches([' ', '\t']).to_string())
+                .collect(),
+        ));
+    } else {
+        blocks.push(TextBlock::Paragraph(join_wrapped_lines(lines)));
+    }
+}
+
+fn to_owned_lines(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
+/// `# Heading` (1..=6 hashes followed by a space).
+fn heading_line(line: &str) -> Option<(u32, String)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = trimmed.get(hashes..)?.strip_prefix(' ')?;
+    let text = rest.trim();
+    (!text.is_empty()).then(|| (hashes as u32, text.to_string()))
+}
+
+fn is_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3
+        && (trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '_' | '=' | '─'))
+            || trimmed.chars().all(|ch| ch == '*'))
+}
+
+/// A block of aligned table output: html2text draws HTML/EPUB tables with
+/// box-drawing characters and Markdown with pipes. Both need a monospace font
+/// to keep the columns lining up, so they stay verbatim instead of being
+/// re-flowed into a paragraph.
+fn is_table_block(lines: &[&str]) -> bool {
+    if lines.len() < 2 {
+        return false;
+    }
+    let table_lines = lines
+        .iter()
+        .filter(|line| line.contains('│') || line.contains('|') || line.contains('─'))
+        .count();
+    table_lines * 2 > lines.len()
+}
+
+fn is_list_item(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if ["- ", "* ", "+ "]
+        .iter()
+        .any(|marker| trimmed.starts_with(marker))
+    {
+        return true;
+    }
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && trimmed[digits..].starts_with(". ")
+}
+
+/// Join hard-wrapped lines back into one paragraph so egui re-wraps them at
+/// the viewport width; keep intentionally short lines (verse, narrow lists)
+/// and structured records (log lines) exactly as they are.
+fn join_wrapped_lines(lines: &[&str]) -> String {
+    let long = lines
+        .iter()
+        .filter(|line| line.trim().chars().count() >= 80)
+        .count();
+    let prose = long * 2 >= lines.len() && !lines.iter().any(|line| looks_like_record(line));
+    if !prose {
+        return lines.join("\n");
+    }
+    let mut joined = String::new();
+    for line in lines {
+        let line = line.trim();
+        if joined.is_empty() {
+            joined.push_str(line);
+        } else if joined.ends_with('-') {
+            // A word broken across the wrap: rejoin without a space.
+            joined.push_str(line);
+        } else {
+            joined.push(' ');
+            joined.push_str(line);
+        }
+    }
+    joined
+}
+
+/// A line that reads like a structured record — a timestamped log entry or a
+/// stack frame — rather than flowing prose. Those must keep their own breaks.
+fn looks_like_record(line: &str) -> bool {
+    let trimmed = line.trim();
+    let digits = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    digits >= 2
+        && matches!(trimmed.as_bytes().get(digits), Some(b'-' | b'/' | b':'))
+        && trimmed.len() > digits + 1
+}
+
 fn effective_render_dpi(logical_dpi: u32, pixels_per_point: f32) -> u32 {
     let scaled = logical_dpi as f32 * pixels_per_point;
     (scaled.round() as u32).clamp(36, 300)
@@ -3657,19 +4245,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use eframe::egui::{self, Color32, FontFamily, FontId};
+    use sqwakvox_acp::doc as acp_doc;
     use sqwakvox_acp::{
         AcpEvent, ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionView, ContextScope,
-        RectView, UiUpdate,
+        DocRequest, RectView, UiUpdate,
     };
     use sqwakvox_doc::{DocId, DocInfo};
 
     use super::{
         AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChartPalette, ChatItem,
-        OpenDocument, PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode,
+        OpenDocument, PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, TextBlock, ThemeMode,
         build_chat_layout_job_with_fonts, build_chat_layout_job_with_palette,
         default_agent_command_from_env, effective_render_dpi, ensure_proportional_hack_fallback,
         format_open_command, install_system_sans_font, page_display_size, parse_active_docs_range,
-        parse_agent_docs_list, redact_key_command,
+        parse_agent_docs_list, redact_key_command, split_text_blocks,
     };
 
     fn temp_doc(name: &str, body: &str) -> PathBuf {
@@ -4391,5 +4980,298 @@ Activated already-loaded document `report-b.pdf`.### Open Documents
         );
 
         let _ = fs::remove_file(path_a);
+    }
+
+    // -----------------------------------------------------------------------
+    // `_doc/*` requests from the agent
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn agent_seek_request_jumps_the_canvas_and_replies() {
+        let path = temp_doc("agent-seek.txt", "one\u{c}two\u{c}three");
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let doc_id = app.active_doc_id.clone().unwrap();
+
+        app.handle_doc_request(
+            41,
+            DocRequest::Seek(acp_doc::SeekParams {
+                session_id: None,
+                doc_id: doc_id.0.clone(),
+                page: 3,
+                rect: None,
+                anchor: None,
+            }),
+        );
+
+        let (request_id, result) = app.doc_replies.last().expect("seek reply").clone();
+        assert_eq!(request_id, 41);
+        let result = result.expect("seek succeeds");
+        assert_eq!(result["currentPage"], 3);
+        assert_eq!(app.doc_by_id(&doc_id).unwrap().current_page, 3);
+        drain_doc_events_until(&mut app, |a| {
+            a.doc_by_id(&doc_id)
+                .and_then(|doc| doc.rendered_page.as_ref())
+                .is_some_and(|render| render.page == 3)
+        });
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_get_text_request_answers_with_the_page_range() {
+        let path = temp_doc("agent-text.txt", "alpha\u{c}beta");
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let doc_id = app.active_doc_id.clone().unwrap();
+
+        app.handle_doc_request(
+            7,
+            DocRequest::GetText(acp_doc::GetTextParams {
+                session_id: None,
+                doc_id: doc_id.0.clone(),
+                start_page: 1,
+                end_page: 1,
+            }),
+        );
+        // The answer waits for the document worker.
+        assert!(!app.pending_doc_replies.is_empty());
+        drain_doc_events_until(&mut app, |a| a.pending_doc_replies.is_empty());
+
+        let (request_id, result) = app.doc_replies.last().expect("get_text reply").clone();
+        assert_eq!(request_id, 7);
+        let result = result.expect("get_text succeeds");
+        assert_eq!(result["pages"][0]["page"], 1);
+        assert_eq!(result["pages"][0]["text"], "alpha");
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_load_request_opens_and_reports_the_document() {
+        let path = temp_doc("agent-load.txt", "hello\u{c}world");
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+
+        app.handle_doc_request(
+            11,
+            DocRequest::Load(acp_doc::LoadParams {
+                session_id: None,
+                path: path.display().to_string(),
+                password: None,
+                options: None,
+            }),
+        );
+        assert!(!app.pending_doc_replies.is_empty());
+        drain_doc_events_until(&mut app, |a| {
+            a.open_docs.len() == 1 && a.pending_doc_replies.is_empty()
+        });
+
+        let (request_id, result) = app.doc_replies.last().expect("load reply").clone();
+        assert_eq!(request_id, 11);
+        let result = result.expect("load succeeds");
+        assert_eq!(result["pageCount"], 2);
+        let doc_id = app.active_doc_id.clone().unwrap();
+        assert_eq!(result["docId"].as_str(), Some(doc_id.0.as_str()));
+        assert!(result["title"].is_string());
+        assert!(result["mimeType"].is_string());
+        // The agent asked for the document itself, so no /open echo is queued.
+        assert!(app.pending_sync_opens.is_empty());
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_load_request_for_an_open_document_answers_immediately() {
+        let path = temp_doc("agent-load-twice.txt", "once\u{c}twice");
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+
+        app.handle_doc_request(
+            17,
+            DocRequest::Load(acp_doc::LoadParams {
+                session_id: None,
+                path: path.display().to_string(),
+                password: None,
+                options: None,
+            }),
+        );
+
+        let (request_id, result) = app.doc_replies.last().expect("load reply").clone();
+        assert_eq!(request_id, 17);
+        assert!(result.expect("load succeeds")["pageCount"] == 2);
+        assert!(app.pending_doc_replies.is_empty());
+        assert_eq!(app.open_docs.len(), 1, "no duplicate tab is opened");
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_search_request_answers_without_touching_the_canvas() {
+        let path = temp_doc("agent-search.txt", "find me here\u{c}nothing");
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let doc_id = app.active_doc_id.clone().unwrap();
+
+        app.handle_doc_request(
+            9,
+            DocRequest::Search(acp_doc::SearchParams {
+                session_id: None,
+                doc_id: doc_id.0.clone(),
+                query: "find".to_string(),
+                case_sensitive: false,
+            }),
+        );
+        drain_doc_events_until(&mut app, |a| a.pending_doc_replies.is_empty());
+
+        let (request_id, result) = app.doc_replies.last().expect("search reply").clone();
+        assert_eq!(request_id, 9);
+        let result = result.expect("search succeeds");
+        assert_eq!(result["hits"][0]["page"], 1);
+        assert!(
+            result["hits"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("find")
+        );
+
+        // A search from the agent is a pure read: the canvas stays put and the
+        // user's own search highlights are untouched.
+        assert_eq!(app.doc_by_id(&doc_id).unwrap().current_page, 1);
+        assert!(app.doc_by_id(&doc_id).unwrap().search_hits.is_empty());
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_view_page_request_returns_text_for_text_documents() {
+        let path = temp_doc("agent-view.txt", "shown\u{c}page two");
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+        app.load_document(path.clone());
+        drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+        let doc_id = app.active_doc_id.clone().unwrap();
+
+        app.handle_doc_request(
+            13,
+            DocRequest::ViewPage(acp_doc::ViewPageParams {
+                session_id: None,
+                doc_id: doc_id.0.clone(),
+                page: 1,
+                dpi: None,
+                scale: None,
+                format: Some(acp_doc::PageFormat::Png),
+            }),
+        );
+        assert!(!app.pending_doc_replies.is_empty());
+        drain_doc_events_until(&mut app, |a| a.pending_doc_replies.is_empty());
+
+        let (request_id, result) = app.doc_replies.last().expect("view_page reply").clone();
+        assert_eq!(request_id, 13);
+        let result = result.expect("view_page succeeds");
+        assert_eq!(result["page"], 1);
+        assert_eq!(result["text"], "shown");
+        assert!(
+            result.get("image").is_none(),
+            "text pages have no raster to return"
+        );
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_request_for_unknown_document_fails() {
+        let mut app = PresenterApp::new_disconnected(Vec::new());
+
+        app.handle_doc_request(
+            3,
+            DocRequest::Seek(acp_doc::SeekParams {
+                session_id: None,
+                doc_id: "missing-doc".to_string(),
+                page: 1,
+                rect: None,
+                anchor: None,
+            }),
+        );
+        let (request_id, result) = app.doc_replies.last().expect("seek reply").clone();
+        assert_eq!(request_id, 3);
+        assert!(result.unwrap_err().contains("unknown docId"));
+        assert!(app.pending_doc_replies.is_empty());
+
+        app.handle_doc_request(
+            4,
+            DocRequest::GetText(acp_doc::GetTextParams {
+                session_id: None,
+                doc_id: "missing-doc".to_string(),
+                start_page: 1,
+                end_page: 5,
+            }),
+        );
+        let (request_id, result) = app.doc_replies.last().expect("get_text reply").clone();
+        assert_eq!(request_id, 4);
+        assert!(result.unwrap_err().contains("unknown docId"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Light restyle of extracted text pages
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn text_blocks_split_headings_rules_lists_and_paragraphs() {
+        let blocks = split_text_blocks(
+            "## Title\nA subtitle line\n\n---\n\n- one\n- two\n\nplain text\ncontinues here",
+        );
+        assert!(matches!(
+            blocks.first(),
+            Some(TextBlock::Heading { level: 2, text }) if text == "Title"
+        ));
+        assert!(
+            matches!(blocks.get(1), Some(TextBlock::Paragraph(subtitle)) if subtitle == "A subtitle line")
+        );
+        assert!(matches!(blocks.get(2), Some(TextBlock::Rule)));
+        assert!(matches!(blocks.get(3), Some(TextBlock::List(items)) if items.len() == 2));
+        assert!(
+            matches!(blocks.last(), Some(TextBlock::Paragraph(text)) if text.contains("plain text"))
+        );
+    }
+
+    #[test]
+    fn wrapped_paragraph_lines_are_joined_but_short_lines_survive() {
+        // html2text wraps around 100 columns; those lines must re-flow.
+        let long_a = "word ".repeat(22).trim_end().to_string(); // ~109 chars
+        let long_b = "more ".repeat(22).trim_end().to_string();
+        let joined = super::join_wrapped_lines(&[long_a.as_str(), long_b.as_str()]);
+        assert!(!joined.contains('\n'));
+        assert!(joined.ends_with("more"));
+
+        // Verse and narrow lines keep their hard breaks.
+        let verse = super::join_wrapped_lines(&["short line", "another"]);
+        assert_eq!(verse, "short line\nanother");
+
+        // Timestamped log lines are records, not prose: never merge them.
+        let log = [
+            "2026-12-20 12:00:00 INFO  boot completed in 900 ms and the rest of the line runs long enough to look like prose",
+            "2026-12-20 12:00:01 WARN  retrying the upstream request after a transient failure, still a long line here",
+        ];
+        let kept = super::join_wrapped_lines(&log);
+        assert!(kept.contains('\n'), "log lines must not be merged");
+    }
+
+    #[test]
+    fn table_blocks_stay_monospace_so_the_columns_line_up() {
+        // html2text draws HTML/EPUB tables with box-drawing characters.
+        let boxed = ["─┬──┬───", "1│2│3", "4│5│6", "─┴──┴───"];
+        assert!(super::is_table_block(&boxed));
+        // Markdown tables use pipes.
+        assert!(super::is_table_block(&[
+            "| a | b |",
+            "|---|---|",
+            "| 1 | 2 |"
+        ]));
+        // Prose that happens to mention a dash is not a table.
+        assert!(!super::is_table_block(&["one line", "another line"]));
+        assert!(!super::is_table_block(&["│"]));
     }
 }

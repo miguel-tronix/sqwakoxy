@@ -33,7 +33,14 @@ page, domain, model, and provider key are all visible in the top bar.*
 ## What it does
 
 - **Document canvas** — load, seek, and page through documents rendered by Sqwakvox,
-  with outline navigation and page/zoom controls.
+  with outline navigation and page/zoom controls. Text-backed documents (plain text,
+  Markdown, HTML, EPUB) are drawn with headings, re-flowed paragraphs, lists and
+  horizontal rules in a proportional font, and the text stays selectable for copying.
+- **Agent document control** — the connected agent drives the presenter through the
+  `_doc/*` extension methods advertised at handshake: load and close documents, jump
+  to a page, render one page as an image (or return its text), pull text for a page
+  range, and search — so it can answer from *part* of a document instead of reading
+  whole files into its context.
 - **Web pages** — type an `http(s)` address in the top-bar address bar (or pass it
   on the command line) to open a web page as a document. Pages are rendered for
   real with a headless Chromium-family browser — falling back to the plain-text
@@ -147,7 +154,11 @@ cargo test
 ```
 
 Use the mock agent for fast UI iteration when a full Sqwakvox checkout is not
-available. Logging can be raised without a rebuild:
+available. Its prompt keywords demo specific flows — `permission`, `elicit`,
+`terminal`, `seek <page>` and `docs`, the last of which drives the presenter's
+`_doc/load`, `_doc/get_text`, `_doc/seek`, `_doc/view_page` and `_doc/search`
+handlers end to end (add `close` to include `_doc/close`). Logging can be raised
+without a rebuild:
 
 ```bash
 RUST_LOG=debug cargo run -p sqwakvox-gui
