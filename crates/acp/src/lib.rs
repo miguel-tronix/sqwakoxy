@@ -23,7 +23,7 @@ pub use bridge::AcpClient;
 pub use event::{
     AcpCommand, AcpEvent, AgentCapabilitiesView, AgentConfig, AgentInfo, CommandView,
     ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionValue, ConfigOptionView,
-    ContextScope, CostView, DocumentContextRef, ElicitationDecision, ElicitationField,
+    ContextScope, CostView, DocRequest, DocumentContextRef, ElicitationDecision, ElicitationField,
     ElicitationFieldKind, ElicitationRequestView, LocationView, ModeView, ModesView,
     PermissionOptionView, PermissionRequestView, PlanEntryView, PromptContext, RectView,
     SubagentView, ToolCallUpdateView, ToolCallView, UiUpdate, UsageView,

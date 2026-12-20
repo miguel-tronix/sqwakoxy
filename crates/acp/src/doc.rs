@@ -14,6 +14,10 @@
 //! _doc/search     SearchParams    -> SearchResult
 //! _doc/seek_notify SeekNotify     -> (notification)
 //! ```
+//!
+//! The parameter types derive `JsonRpcRequest` so [`crate::bridge`] can serve
+//! them as real ACP request handlers; the result types derive `JsonRpcResponse`
+//! so the responder can encode them.
 
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +77,8 @@ impl PageFormat {
 }
 
 /// `_doc/load` parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[request(method = "_doc/load", response = LoadResult)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,7 +92,9 @@ pub struct LoadParams {
 }
 
 /// `_doc/load` result.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadResult {
     pub doc_id: String,
@@ -99,7 +106,8 @@ pub struct LoadResult {
 }
 
 /// `_doc/close` parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[request(method = "_doc/close", response = CloseResult)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,14 +116,24 @@ pub struct CloseParams {
 }
 
 /// `_doc/close` result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseResult {
     pub ok: bool,
 }
 
 /// `_doc/seek` parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[request(method = "_doc/seek", response = SeekResult)]
 #[serde(rename_all = "camelCase")]
 pub struct SeekParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,7 +148,9 @@ pub struct SeekParams {
 }
 
 /// `_doc/seek` result.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct SeekResult {
     pub current_page: u32,
@@ -139,7 +159,8 @@ pub struct SeekResult {
 }
 
 /// `_doc/view_page` parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[request(method = "_doc/view_page", response = ViewPageResult)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewPageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,7 +176,9 @@ pub struct ViewPageParams {
 }
 
 /// `_doc/view_page` result.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Serialize, Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewPageResult {
     pub page: u32,
@@ -174,7 +197,8 @@ pub struct ViewPageResult {
 }
 
 /// `_doc/get_text` parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[request(method = "_doc/get_text", response = GetTextResult)]
 #[serde(rename_all = "camelCase")]
 pub struct GetTextParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,14 +217,17 @@ pub struct PageText {
 }
 
 /// `_doc/get_text` result.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct GetTextResult {
     pub pages: Vec<PageText>,
 }
 
 /// `_doc/search` parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[request(method = "_doc/search", response = SearchResult)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,7 +249,9 @@ pub struct SearchHit {
 }
 
 /// `_doc/search` result.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
@@ -252,4 +281,54 @@ pub mod methods {
     pub const GET_TEXT: &str = "_doc/get_text";
     pub const SEARCH: &str = "_doc/search";
     pub const SEEK_NOTIFY: &str = "_doc/seek_notify";
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol::JsonRpcMessage;
+
+    use super::*;
+
+    /// The derives bind each parameter type to its wire method; keep them in
+    /// step with the names the bridge advertises to the agent.
+    #[test]
+    fn request_types_match_the_advertised_method_names() {
+        assert!(LoadParams::matches_method(methods::LOAD));
+        assert!(!LoadParams::matches_method(methods::CLOSE));
+        assert!(CloseParams::matches_method(methods::CLOSE));
+        assert!(SeekParams::matches_method(methods::SEEK));
+        assert!(ViewPageParams::matches_method(methods::VIEW_PAGE));
+        assert!(GetTextParams::matches_method(methods::GET_TEXT));
+        assert!(SearchParams::matches_method(methods::SEARCH));
+        assert!(!SearchParams::matches_method(methods::SEEK_NOTIFY));
+    }
+
+    #[test]
+    fn results_serialize_with_camel_case_keys() {
+        let load = serde_json::to_value(LoadResult {
+            doc_id: "doc-1".to_string(),
+            title: "Report".to_string(),
+            page_count: 7,
+            mime_type: "application/pdf".to_string(),
+            outline: vec![OutlineItem {
+                title: "Intro".to_string(),
+                page: 1,
+                level: 1,
+            }],
+        })
+        .expect("serialize load result");
+        assert_eq!(load["docId"], "doc-1");
+        assert_eq!(load["pageCount"], 7);
+        assert_eq!(load["outline"][0]["page"], 1);
+
+        let get_text = serde_json::to_value(GetTextResult {
+            pages: vec![PageText {
+                page: 3,
+                text: "hello".to_string(),
+            }],
+        })
+        .expect("serialize get_text result");
+        assert_eq!(get_text["pages"][0]["page"], 3);
+        assert_eq!(get_text["pages"][0]["text"], "hello");
+    }
 }

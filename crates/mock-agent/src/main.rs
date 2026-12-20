@@ -5,6 +5,7 @@
 //! - `permission`: triggers `session/request_permission`
 //! - `subagent`: announces a child session via `subagent_update` and `session_message`
 //! - `seek` / `page <n>`: emits `_doc/seek_notify` to jump the presenter canvas
+//! - `docs`: drives the presenter's `_doc/*` request handlers end to end
 //! - `elicit`: triggers `elicitation/create`
 //! - `terminal`: runs a short `echo` command via `terminal/*`
 //! - default / `plan`: streams thoughts, a plan, a read/search tool call, and an answer
@@ -36,7 +37,10 @@ use agent_client_protocol::{
     Agent, Client, Stdio, UntypedMessage, on_receive_notification, on_receive_request,
 };
 use serde_json::{Value, json};
-use sqwakvox_acp::doc::methods;
+use sqwakvox_acp::doc::{
+    CloseParams, GetTextParams, LoadParams, PageFormat, Rect, SearchParams, SeekParams,
+    ViewPageParams, methods,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Default)]
@@ -238,6 +242,7 @@ async fn send_available_commands(connection: &ConnectionTo<Client>, session_id: 
         AvailableCommand::new("permission", "Test interactive permission approval"),
         AvailableCommand::new("subagent", "Demonstrate child subagent delegation"),
         AvailableCommand::new("seek", "Jump the presenter canvas to a cited page"),
+        AvailableCommand::new("docs", "Drive the presenter's _doc/* request handlers"),
         AvailableCommand::new("elicit", "Open a structured elicitation form"),
         AvailableCommand::new("terminal", "Run a command via client terminal/*"),
     ];
@@ -304,6 +309,15 @@ async fn handle_prompt(
     }
     if lower.contains("terminal") {
         return run_terminal_flow(state, connection, &session_id).await;
+    }
+    if lower.contains("docs") {
+        return run_doc_flow(
+            connection,
+            &session_id,
+            doc_meta.as_ref(),
+            lower.contains("close"),
+        )
+        .await;
     }
     if lower.contains("seek") {
         let target_page = parse_page_number(&lower).unwrap_or(2);
@@ -651,6 +665,196 @@ async fn run_seek_flow(
         ))),
     )
     .await;
+    StopReason::EndTurn
+}
+
+/// Write a small multi-page text document for `_doc/load` when no document is
+/// open, so the flow works from a clean slate too.
+fn write_demo_doc() -> String {
+    let path = std::env::temp_dir().join("sqwakvox-mock-doc.txt");
+    let body = (1..=4)
+        .map(|page| {
+            format!(
+                "Mock page {page}\n\nThe mock agent drove the presenter over `_doc/*` \
+                 to land on this page, so search and text extraction have something \
+                 to chew on."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\u{c}");
+    let _ = std::fs::write(&path, body);
+    path.display().to_string()
+}
+
+/// Stream a `_doc/*` report back into the chat pane.
+async fn send_doc_report(
+    connection: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    report: Vec<String>,
+) {
+    let _ = send_update(
+        connection,
+        session_id,
+        SessionUpdate::AgentMessageChunk(text_chunk(report.join("\n"))),
+    )
+    .await;
+}
+
+/// Exercise the presenter's `_doc/*` request handlers end to end.
+///
+/// Loads the active document (or a generated demo file), pulls text for the
+/// first pages, seeks the canvas, renders a page, searches, and — when the
+/// prompt also says `close` — closes the document again. Every step reports
+/// what came back, so a broken handler shows up as a failed call in the chat.
+async fn run_doc_flow(
+    connection: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    doc_meta: Option<&Value>,
+    close: bool,
+) -> StopReason {
+    let path = doc_meta
+        .and_then(|meta| meta.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(write_demo_doc);
+    let sid = Some(session_id.to_string());
+    let mut report = Vec::new();
+
+    let loaded = match connection
+        .send_request(LoadParams {
+            session_id: sid.clone(),
+            path,
+            password: None,
+            options: None,
+        })
+        .block_task()
+        .await
+    {
+        Ok(result) => {
+            report.push(format!(
+                "`_doc/load` → `{}` · **{}** · {} pages · `{}`",
+                result.doc_id, result.title, result.page_count, result.mime_type
+            ));
+            result
+        }
+        Err(error) => {
+            report.push(format!("`_doc/load` failed: {error}"));
+            send_doc_report(connection, session_id, report).await;
+            return StopReason::EndTurn;
+        }
+    };
+    let doc_id = loaded.doc_id;
+    let last_page = loaded.page_count.max(1);
+
+    // Read only the first pages instead of the whole document.
+    let end_page = last_page.min(3);
+    match connection
+        .send_request(GetTextParams {
+            session_id: sid.clone(),
+            doc_id: doc_id.clone(),
+            start_page: 1,
+            end_page,
+        })
+        .block_task()
+        .await
+    {
+        Ok(result) => {
+            let chars: usize = result
+                .pages
+                .iter()
+                .map(|page| page.text.chars().count())
+                .sum();
+            report.push(format!(
+                "`_doc/get_text` pages 1-{end_page} → {} page(s), {chars} characters",
+                result.pages.len()
+            ));
+        }
+        Err(error) => report.push(format!("`_doc/get_text` failed: {error}")),
+    }
+
+    // Jump the canvas to a cited page and highlight the citation.
+    let target = last_page.min(2);
+    match connection
+        .send_request(SeekParams {
+            session_id: sid.clone(),
+            doc_id: doc_id.clone(),
+            page: target,
+            rect: Some(Rect {
+                x: 0.05,
+                y: 0.1,
+                width: 0.9,
+                height: 0.15,
+            }),
+            anchor: None,
+        })
+        .block_task()
+        .await
+    {
+        Ok(result) => report.push(format!(
+            "`_doc/seek` → page {} (canvas highlighted)",
+            result.current_page
+        )),
+        Err(error) => report.push(format!("`_doc/seek` failed: {error}")),
+    }
+
+    // Render that page: an image for raster documents, its text otherwise.
+    match connection
+        .send_request(ViewPageParams {
+            session_id: sid.clone(),
+            doc_id: doc_id.clone(),
+            page: target,
+            dpi: Some(96),
+            scale: None,
+            format: Some(PageFormat::Png),
+        })
+        .block_task()
+        .await
+    {
+        Ok(result) => report.push(format!(
+            "`_doc/view_page` page {} → {}x{} · {} base64 image chars · {} text chars",
+            result.page,
+            result.width,
+            result.height,
+            result.image.as_ref().map_or(0, String::len),
+            result.text.as_ref().map_or(0, |text| text.chars().count()),
+        )),
+        Err(error) => report.push(format!("`_doc/view_page` failed: {error}")),
+    }
+
+    // Search without moving the user's canvas.
+    match connection
+        .send_request(SearchParams {
+            session_id: sid.clone(),
+            doc_id: doc_id.clone(),
+            query: "page".to_string(),
+            case_sensitive: false,
+        })
+        .block_task()
+        .await
+    {
+        Ok(result) => report.push(format!(
+            "`_doc/search` \"page\" → {} hit(s), first on page {}",
+            result.hits.len(),
+            result.hits.first().map_or(0, |hit| hit.page)
+        )),
+        Err(error) => report.push(format!("`_doc/search` failed: {error}")),
+    }
+
+    if close {
+        match connection
+            .send_request(CloseParams {
+                session_id: sid,
+                doc_id,
+            })
+            .block_task()
+            .await
+        {
+            Ok(result) => report.push(format!("`_doc/close` → ok: {}", result.ok)),
+            Err(error) => report.push(format!("`_doc/close` failed: {error}")),
+        }
+    }
+
+    send_doc_report(connection, session_id, report).await;
     StopReason::EndTurn
 }
 

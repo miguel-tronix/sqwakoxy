@@ -10,6 +10,10 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::doc::{
+    CloseParams, GetTextParams, LoadParams, SearchParams, SeekParams, ViewPageParams,
+};
+
 /// Connection settings for an ACP agent.
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -273,6 +277,27 @@ pub struct RectView {
     pub height: f32,
 }
 
+/// A `_doc/*` request the agent wants the presenter to fulfil.
+///
+/// The bridge parses the wire parameters, forwards the request as an
+/// [`AcpEvent::DocRequest`] and answers the agent once the GUI replies with
+/// [`AcpCommand::RespondDocRequest`].
+#[derive(Clone, Debug)]
+pub enum DocRequest {
+    /// `_doc/load`: open a document (path, `file://` URI or URL).
+    Load(LoadParams),
+    /// `_doc/close`: close an open document.
+    Close(CloseParams),
+    /// `_doc/seek`: jump the presenter canvas to a page.
+    Seek(SeekParams),
+    /// `_doc/view_page`: render one page as an image (or its text).
+    ViewPage(ViewPageParams),
+    /// `_doc/get_text`: extract plain text for a page range.
+    GetText(GetTextParams),
+    /// `_doc/search`: search the document.
+    Search(SearchParams),
+}
+
 /// Events emitted by the ACP bridge.
 #[derive(Clone, Debug)]
 pub enum AcpEvent {
@@ -304,6 +329,12 @@ pub enum AcpEvent {
     },
     PermissionRequest(PermissionRequestView),
     ElicitationRequest(ElicitationRequestView),
+    /// A `_doc/*` request from the agent; answer with
+    /// [`AcpCommand::RespondDocRequest`].
+    DocRequest {
+        request_id: u64,
+        request: DocRequest,
+    },
     Error(String),
     Disconnected(String),
 }
@@ -499,6 +530,12 @@ pub enum AcpCommand {
     RespondElicitation {
         request_id: u64,
         decision: ElicitationDecision,
+    },
+    /// Answer a queued [`AcpEvent::DocRequest`]. `Ok` holds the JSON result
+    /// of the `_doc/*` call; `Err` is reported to the agent as an error.
+    RespondDocRequest {
+        request_id: u64,
+        result: Result<Value, String>,
     },
     Shutdown,
 }
