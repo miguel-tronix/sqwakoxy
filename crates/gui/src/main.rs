@@ -12,11 +12,19 @@ fn main() -> eframe::Result<()> {
         .init();
 
     let initial_docs: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Sqwakvox — ACP Document Presenter")
+        .with_app_id("sqwakoxy")
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([960.0, 600.0]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/sqwakoxy-256.png"))
+    {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Sqwakvox — ACP Document Presenter")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([960.0, 600.0]),
+        viewport,
         ..Default::default()
     };
 

@@ -10,6 +10,10 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::doc::{
+    CloseParams, GetTextParams, LoadParams, SearchParams, SeekParams, ViewPageParams,
+};
+
 /// Connection settings for an ACP agent.
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -273,6 +277,27 @@ pub struct RectView {
     pub height: f32,
 }
 
+/// A `_doc/*` request the agent wants the presenter to fulfil.
+///
+/// The bridge parses the wire parameters, forwards the request as an
+/// [`AcpEvent::DocRequest`] and answers the agent once the GUI replies with
+/// [`AcpCommand::RespondDocRequest`].
+#[derive(Clone, Debug)]
+pub enum DocRequest {
+    /// `_doc/load`: open a document (path, `file://` URI or URL).
+    Load(LoadParams),
+    /// `_doc/close`: close an open document.
+    Close(CloseParams),
+    /// `_doc/seek`: jump the presenter canvas to a page.
+    Seek(SeekParams),
+    /// `_doc/view_page`: render one page as an image (or its text).
+    ViewPage(ViewPageParams),
+    /// `_doc/get_text`: extract plain text for a page range.
+    GetText(GetTextParams),
+    /// `_doc/search`: search the document.
+    Search(SearchParams),
+}
+
 /// Events emitted by the ACP bridge.
 #[derive(Clone, Debug)]
 pub enum AcpEvent {
@@ -304,6 +329,12 @@ pub enum AcpEvent {
     },
     PermissionRequest(PermissionRequestView),
     ElicitationRequest(ElicitationRequestView),
+    /// A `_doc/*` request from the agent; answer with
+    /// [`AcpCommand::RespondDocRequest`].
+    DocRequest {
+        request_id: u64,
+        request: DocRequest,
+    },
     Error(String),
     Disconnected(String),
 }
@@ -313,6 +344,8 @@ pub enum AcpEvent {
 pub struct DocumentContextRef {
     pub doc_id: String,
     pub doc_path: PathBuf,
+    /// Source URL when the document is a web page loaded by the presenter.
+    pub url: Option<String>,
     pub page: u32,
     pub page_count: u32,
     pub active: bool,
@@ -331,6 +364,9 @@ pub enum ContextScope {
 pub struct PromptContext {
     pub doc_id: Option<String>,
     pub doc_path: Option<PathBuf>,
+    /// Source URL of the active document when it is a web page, so the agent
+    /// receives the page the user is actually looking at.
+    pub url: Option<String>,
     pub page: Option<u32>,
     pub page_count: Option<u32>,
     pub selection: Option<String>,
@@ -358,13 +394,19 @@ impl PromptContext {
             ));
             for (idx, doc) in self.documents.iter().enumerate() {
                 let marker = if doc.active { " [active]" } else { "" };
+                let web = doc
+                    .url
+                    .as_deref()
+                    .map(|url| format!(" [web: {url}]"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "Document {}{}: {} (page {} of {})",
+                    "Document {}{}: {} (page {} of {}){}",
                     idx + 1,
                     marker,
                     doc.doc_path.display(),
                     doc.page,
-                    doc.page_count
+                    doc.page_count,
+                    web
                 ));
             }
         } else {
@@ -372,6 +414,9 @@ impl PromptContext {
                 lines.push(format!("Document: {}", path.display()));
             } else if let Some(doc_id) = &self.doc_id {
                 lines.push(format!("Document: {doc_id}"));
+            }
+            if let Some(url) = &self.url {
+                lines.push(format!("URL: {url}"));
             }
             if let Some(page) = self.page {
                 match self.page_count {
@@ -404,6 +449,9 @@ impl PromptContext {
         if let Some(path) = &self.doc_path {
             document.insert("path".into(), Value::String(path.display().to_string()));
         }
+        if let Some(url) = &self.url {
+            document.insert("url".into(), Value::String(url.clone()));
+        }
         if let Some(page) = self.page {
             document.insert("page".into(), Value::from(page));
         }
@@ -424,13 +472,17 @@ impl PromptContext {
                 .documents
                 .iter()
                 .map(|doc| {
-                    serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "docId": doc.doc_id,
                         "path": doc.doc_path.display().to_string(),
                         "page": doc.page,
                         "pageCount": doc.page_count,
                         "active": doc.active,
-                    })
+                    });
+                    if let Some(url) = &doc.url {
+                        entry["url"] = Value::String(url.clone());
+                    }
+                    entry
                 })
                 .collect();
             document.insert("documents".into(), Value::Array(docs_json));
@@ -479,6 +531,12 @@ pub enum AcpCommand {
         request_id: u64,
         decision: ElicitationDecision,
     },
+    /// Answer a queued [`AcpEvent::DocRequest`]. `Ok` holds the JSON result
+    /// of the `_doc/*` call; `Err` is reported to the agent as an error.
+    RespondDocRequest {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
     Shutdown,
 }
 
@@ -517,6 +575,7 @@ mod tests {
         let ctx = PromptContext {
             doc_id: Some("doc-2".to_string()),
             doc_path: Some(PathBuf::from("/tmp/b.md")),
+            url: None,
             page: Some(2),
             page_count: Some(5),
             selection: None,
@@ -526,6 +585,7 @@ mod tests {
                 DocumentContextRef {
                     doc_id: "doc-2".to_string(),
                     doc_path: PathBuf::from("/tmp/b.md"),
+                    url: None,
                     page: 2,
                     page_count: 5,
                     active: true,
@@ -533,6 +593,7 @@ mod tests {
                 DocumentContextRef {
                     doc_id: "doc-1".to_string(),
                     doc_path: PathBuf::from("/tmp/a.md"),
+                    url: Some("https://example.com/docs".to_string()),
                     page: 1,
                     page_count: 4,
                     active: false,
@@ -540,6 +601,7 @@ mod tests {
                 DocumentContextRef {
                     doc_id: "doc-3".to_string(),
                     doc_path: PathBuf::from("/tmp/c.md"),
+                    url: None,
                     page: 4,
                     page_count: 6,
                     active: false,
@@ -550,13 +612,44 @@ mod tests {
         let prefix = ctx.render_prefix().expect("prefix");
         assert!(prefix.contains("Scope: All 3 open documents (expert area: SWE)"));
         assert!(prefix.contains("Document 1 [active]: /tmp/b.md (page 2 of 5)"));
-        assert!(prefix.contains("Document 2: /tmp/a.md (page 1 of 4)"));
+        assert!(
+            prefix.contains("Document 2: /tmp/a.md (page 1 of 4) [web: https://example.com/docs]")
+        );
         assert!(prefix.contains("Document 3: /tmp/c.md (page 4 of 6)"));
 
         let meta = ctx.meta().expect("meta");
         let doc = meta.get("_document").unwrap().as_object().unwrap();
         assert_eq!(doc.get("scope").unwrap(), "all_open");
         assert_eq!(doc.get("expertArea").unwrap(), "SWE");
-        assert_eq!(doc.get("documents").unwrap().as_array().unwrap().len(), 3);
+        let documents = doc.get("documents").unwrap().as_array().unwrap();
+        assert_eq!(documents.len(), 3);
+        assert_eq!(
+            documents[1]["url"].as_str(),
+            Some("https://example.com/docs")
+        );
+        assert!(documents[0].get("url").is_none());
+    }
+
+    #[test]
+    fn prompt_context_passes_the_web_page_url_to_the_agent() {
+        let ctx = PromptContext {
+            doc_id: Some("doc-7".to_string()),
+            doc_path: Some(PathBuf::from(
+                "/home/user/.cache/sqwakvox/web/example.com-abcd.html",
+            )),
+            url: Some("https://example.com/docs".to_string()),
+            page: Some(1),
+            page_count: Some(4),
+            ..Default::default()
+        };
+
+        let prefix = ctx.render_prefix().expect("prefix");
+        assert!(prefix.contains("Document: /home/user/.cache/sqwakvox/web/example.com-abcd.html"));
+        assert!(prefix.contains("URL: https://example.com/docs"));
+        assert!(!prefix.contains("Scope: All"));
+
+        let meta = ctx.meta().expect("meta");
+        let doc = meta.get("_document").unwrap().as_object().unwrap();
+        assert_eq!(doc.get("url").unwrap(), "https://example.com/docs");
     }
 }

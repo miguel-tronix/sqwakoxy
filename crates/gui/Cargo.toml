@@ -10,12 +10,15 @@ license.workspace = true
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "accesskit",
+    "clipboard",
     "default_fonts",
     "wayland",
     "x11",
     "system_fonts",
 ] }
+base64.workspace = true
 rfd = "0.15"
+serde.workspace = true
 serde_json.workspace = true
 sqwakvox-acp.workspace = true
 sqwakvox-doc.workspace = true
