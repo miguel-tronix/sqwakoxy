@@ -20,6 +20,8 @@ use sqwakvox_doc::{
     next_request_id,
 };
 
+use crate::theme::{self, Palette, TOOLBAR_HEIGHT, ThemeMode};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MoreDirection {
     Up,
@@ -34,60 +36,6 @@ enum SyncKind {
     Docs,
     UserDocCommand,
     UserClose,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThemeMode {
-    Dark,
-    Light,
-    Paper,
-    HighContrast,
-}
-
-impl ThemeMode {
-    const ALL: [Self; 4] = [Self::Dark, Self::Light, Self::Paper, Self::HighContrast];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::Paper => "Paper",
-            Self::HighContrast => "High Contrast",
-        }
-    }
-
-    fn is_dark(self) -> bool {
-        matches!(self, Self::Dark | Self::HighContrast)
-    }
-
-    fn visuals(self) -> egui::Visuals {
-        let mut v = match self {
-            Self::Dark => egui::Visuals::dark(),
-            Self::Light => egui::Visuals::light(),
-            Self::Paper => {
-                let mut v = egui::Visuals::light();
-                v.panel_fill = Color32::from_rgb(246, 241, 230);
-                v.window_fill = Color32::from_rgb(250, 246, 237);
-                v.extreme_bg_color = Color32::from_rgb(255, 252, 245);
-                v.faint_bg_color = Color32::from_rgb(237, 230, 214);
-                v.override_text_color = Some(Color32::from_rgb(42, 37, 30));
-                v
-            }
-            Self::HighContrast => {
-                let mut v = egui::Visuals::dark();
-                v.panel_fill = Color32::from_rgb(12, 12, 14);
-                v.window_fill = Color32::from_rgb(14, 14, 18);
-                v.extreme_bg_color = Color32::BLACK;
-                v.faint_bg_color = Color32::from_rgb(26, 26, 32);
-                v.override_text_color = Some(Color32::from_rgb(248, 250, 252));
-                v
-            }
-        };
-        // Snap glyphs to whole pixels at 1x scale instead of 4-bin subpixel
-        // rasterization, which smears vertical stems on low-DPI displays.
-        v.text_options.subpixel_binning = false;
-        v
-    }
 }
 
 struct OpenDocument {
@@ -2028,265 +1976,59 @@ impl eframe::App for PresenterApp {
 
 impl PresenterApp {
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top_toolbar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let docs_btn_label = if self.open_docs.is_empty() {
-                    "◧ Docs".to_string()
-                } else {
-                    format!("◧ Docs ({})", self.open_docs.len())
-                };
-                if ui
-                    .selectable_label(self.show_left_sidebar, docs_btn_label)
-                    .on_hover_text("Show or hide the documents and outline sidebar")
+        let p = self.theme.palette();
+        let bar_frame = egui::Frame::new()
+            .fill(p.bg_sidebar)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        egui::Panel::top("top_toolbar")
+            .frame(bar_frame)
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = TOOLBAR_HEIGHT;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.horizontal_wrapped(|ui| {
+                    let docs_label = if self.open_docs.is_empty() {
+                        "Docs".to_string()
+                    } else {
+                        format!("Docs ({})", self.open_docs.len())
+                    };
+                    if theme::icon_button(
+                        ui,
+                        p,
+                        theme::Icon::Docs,
+                        &docs_label,
+                        self.show_left_sidebar,
+                        "Show or hide the documents and outline sidebar",
+                    )
                     .clicked()
-                {
-                    self.show_left_sidebar = !self.show_left_sidebar;
-                }
-                ui.separator();
-
-                if ui.button("Open Doc...").clicked() {
-                    self.open_file_dialog();
-                }
-
-                ui.separator();
-                let url_response = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.url_input)
-                            .hint_text("https://…")
-                            .desired_width(190.0),
-                    )
-                    .on_hover_text(
-                        "Load a web page: it is rendered on the canvas and the URL is shared \
-                         with the ACP agent as prompt context",
-                    );
-                let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let submit_url = ui.button("Load").clicked()
-                    || (enter_pressed && (url_response.has_focus() || url_response.lost_focus()));
-                if submit_url {
-                    let raw = self.url_input.trim().to_string();
-                    if !raw.is_empty() {
-                        self.load_url(&raw);
-                    }
-                }
-
-                let active_snapshot = self.active_doc().map(|doc| {
-                    (
-                        doc.info.doc_id.clone(),
-                        doc.info.page_count,
-                        doc.current_page,
-                        doc.dpi,
-                        doc.search_hits.len(),
-                    )
-                });
-                if let Some((doc_id, page_count, current_page, dpi, hit_count)) = active_snapshot {
-                    ui.separator();
-                    if ui.button("◀").clicked() && current_page > 1 {
-                        self.navigate_to_page(&doc_id, current_page - 1, true);
-                    }
-                    let resp = ui
-                        .add(egui::TextEdit::singleline(&mut self.page_input).desired_width(40.0));
-                    if resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && let Ok(page) = self.page_input.trim().parse::<u32>()
                     {
-                        let clamped = page.clamp(1, page_count);
-                        self.navigate_to_page(&doc_id, clamped, false);
-                    }
-                    ui.label(format!("/ {page_count}"));
-                    if ui.button("▶").clicked() && current_page < page_count {
-                        self.navigate_to_page(&doc_id, current_page + 1, true);
+                        self.show_left_sidebar = !self.show_left_sidebar;
                     }
 
-                    ui.separator();
-                    if ui.button("−").clicked() && dpi > 60 {
-                        let new_dpi = (dpi - 20).max(60);
-                        self.default_dpi = new_dpi;
-                        if let Some(doc) = self.doc_by_id_mut(&doc_id) {
-                            doc.dpi = new_dpi;
-                        }
-                        self.seek_and_render(&doc_id, current_page);
-                    }
-                    ui.label(format!("{dpi} dpi"));
-                    if ui.button("+").clicked() && dpi < 240 {
-                        let new_dpi = (dpi + 20).min(240);
-                        self.default_dpi = new_dpi;
-                        if let Some(doc) = self.doc_by_id_mut(&doc_id) {
-                            doc.dpi = new_dpi;
-                        }
-                        self.seek_and_render(&doc_id, current_page);
-                    }
-
-                    ui.separator();
-                    let mut search_query = self
-                        .doc_by_id(&doc_id)
-                        .map(|doc| doc.search_query.clone())
-                        .unwrap_or_default();
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut search_query)
-                            .hint_text("Search document...")
-                            .desired_width(140.0),
-                    );
-                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
-                        doc.search_query = search_query.clone();
-                    }
-                    let trigger_search = ui.button("Find").clicked()
-                        || (search_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if trigger_search {
-                        let request_id = next_request_id();
-                        self.pending_searches.insert(request_id, doc_id.clone());
-                        self.doc_service
-                            .search(request_id, doc_id.clone(), search_query, false);
-                    }
-                    if hit_count > 0 {
-                        ui.label(format!("{hit_count} hits"));
-                    }
-                }
-
-                let right_width = ui.available_width().max(420.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_width, 22.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if ui
-                            .selectable_label(self.show_chat_pane, "💬 ACP Chat")
-                            .on_hover_text("Show or hide the ACP chat and controls panel")
-                            .clicked()
-                        {
-                            self.show_chat_pane = !self.show_chat_pane;
-                        }
-                        egui::ComboBox::from_id_salt("theme_combo")
-                            .width(96.0)
-                            .selected_text(format!("Theme: {}", self.theme.label()))
-                            .show_ui(ui, |ui| {
-                                for mode in ThemeMode::ALL {
-                                    ui.selectable_value(&mut self.theme, mode, mode.label());
-                                }
-                            })
-                            .response
-                            .on_hover_text("Switch UI color theme");
-                        if let Some(usage) = &self.usage {
-                            let cost = usage
-                                .cost
-                                .as_ref()
-                                .map(|c| format!(" · {:.4} {}", c.amount, c.currency))
-                                .unwrap_or_default();
-                            ui.label(format!("Tokens: {}/{}{}", usage.used, usage.size, cost));
-                        }
-                        if ui.button("Reconnect").clicked() {
-                            self.connect_agent();
-                        }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.agent_command)
-                                .desired_width(160.0),
-                        )
-                        .on_hover_text(
-                            "ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)",
-                        );
-                        if self.has_command("key")
-                            && ui
-                                .selectable_label(self.show_key_modal, "🔑 Key")
-                                .on_hover_text("Configure session API key (/key)")
-                                .clicked()
-                        {
-                            self.show_key_modal = !self.show_key_modal;
-                        }
-                        for option in self.config_options.clone() {
-                            match &option.kind {
-                                ConfigOptionKindView::Select {
-                                    current_value,
-                                    options,
-                                } => {
-                                    let selected_label = options
-                                        .iter()
-                                        .find(|choice| &choice.id == current_value)
-                                        .map(|choice| choice.name.clone())
-                                        .unwrap_or_else(|| current_value.clone());
-                                    let combo =
-                                        egui::ComboBox::from_id_salt(format!("cfg_{}", option.id))
-                                            .selected_text(selected_label);
-                                    combo
-                                        .show_ui(ui, |ui| {
-                                            for choice in options {
-                                                let label = match &choice.group {
-                                                    Some(group) => {
-                                                        format!("{group}: {}", choice.name)
-                                                    }
-                                                    None => choice.name.clone(),
-                                                };
-                                                let mut resp = ui.selectable_label(
-                                                    &choice.id == current_value,
-                                                    label,
-                                                );
-                                                if let Some(desc) = &choice.description {
-                                                    resp = resp.on_hover_text(desc);
-                                                }
-                                                if resp.clicked()
-                                                    && let Some(client) = &self.acp
-                                                {
-                                                    client.send(AcpCommand::SetConfigOption {
-                                                        config_id: option.id.clone(),
-                                                        value: ConfigOptionValue::Select(
-                                                            choice.id.clone(),
-                                                        ),
-                                                    });
-                                                }
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text(
-                                            option.description.as_deref().unwrap_or(&option.name),
-                                        );
-                                }
-                                ConfigOptionKindView::Boolean { current_value } => {
-                                    let mut checked = *current_value;
-                                    let mut resp = ui.checkbox(&mut checked, &option.name);
-                                    if let Some(desc) = &option.description {
-                                        resp = resp.on_hover_text(desc);
-                                    }
-                                    if resp.changed()
-                                        && let Some(client) = &self.acp
-                                    {
-                                        client.send(AcpCommand::SetConfigOption {
-                                            config_id: option.id.clone(),
-                                            value: ConfigOptionValue::Boolean(checked),
-                                        });
-                                    }
-                                }
+                    let right_width = ui.available_width().max(420.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_width, TOOLBAR_HEIGHT),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let chat_resp = theme::icon_button(
+                                ui,
+                                p,
+                                theme::Icon::Chat,
+                                "ACP Chat",
+                                self.show_chat_pane,
+                                "Show or hide the ACP chat and controls panel",
+                            );
+                            if chat_resp.clicked() {
+                                self.show_chat_pane = !self.show_chat_pane;
                             }
-                        }
-                        if let Some(modes) = self.modes.clone() {
-                            egui::ComboBox::from_id_salt("mode_combo")
-                                .selected_text(modes.current_mode_id.clone())
-                                .show_ui(ui, |ui| {
-                                    for mode in &modes.available {
-                                        if ui
-                                            .selectable_label(
-                                                mode.id == modes.current_mode_id,
-                                                &mode.name,
-                                            )
-                                            .clicked()
-                                            && let Some(client) = &self.acp
-                                        {
-                                            client.send(AcpCommand::SetMode {
-                                                mode_id: mode.id.clone(),
-                                            });
-                                        }
-                                    }
-                                });
-                        }
-                        ui.add_sized(
-                            [150.0, 18.0],
-                            egui::Label::new(RichText::new(&self.acp_status).small()).truncate(),
-                        )
-                        .on_hover_text(&self.acp_status);
-                    },
-                );
+                        },
+                    );
+                });
             });
-        });
     }
 
     fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme.palette();
         let mut switch_to: Option<DocId> = None;
         let mut close_id: Option<DocId> = None;
         let mut sync_from_agent = false;
@@ -2296,7 +2038,7 @@ impl PresenterApp {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("Documents");
+                        theme::panel_title(ui, p, "Documents");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("«")
@@ -2316,11 +2058,166 @@ impl PresenterApp {
                             }
                         });
                     });
-                    ui.label(RichText::new(&self.doc_status).small());
+                    ui.label(RichText::new(&self.doc_status).small().color(p.text_muted));
+
+                    ui.separator();
+                    theme::section_label(ui, p, "Document Controls");
+
+                    if ui.button("Open Doc...").clicked() {
+                        self.open_file_dialog();
+                    }
+
+                    theme::control_group(ui, p, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let url_response = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.url_input)
+                                        .hint_text("https://…")
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(80.0),
+                                )
+                                .on_hover_text(
+                                    "Load a web page: it is rendered on the canvas and the URL is \
+                                     shared with the ACP agent as prompt context",
+                                );
+                            let enter_pressed =
+                                ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            let submit_url = theme::icon_button(
+                                ui,
+                                p,
+                                theme::Icon::Load,
+                                "Load",
+                                false,
+                                "Load the URL in the document viewer",
+                            )
+                            .clicked()
+                                || (enter_pressed
+                                    && (url_response.has_focus() || url_response.lost_focus()));
+                            if submit_url {
+                                let raw = self.url_input.trim().to_string();
+                                if !raw.is_empty() {
+                                    self.load_url(&raw);
+                                }
+                            }
+                        });
+                    });
+
+                    let active_snapshot = self.active_doc().map(|doc| {
+                        (
+                            doc.info.doc_id.clone(),
+                            doc.info.page_count,
+                            doc.current_page,
+                            doc.dpi,
+                            doc.search_hits.len(),
+                        )
+                    });
+                    if let Some((doc_id, page_count, current_page, dpi, hit_count)) =
+                        active_snapshot
+                    {
+                        theme::control_group(ui, p, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui.button("◀").clicked() && current_page > 1 {
+                                    self.navigate_to_page(&doc_id, current_page - 1, true);
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.page_input)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(32.0),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && let Ok(page) = self.page_input.trim().parse::<u32>()
+                                {
+                                    let clamped = page.clamp(1, page_count);
+                                    self.navigate_to_page(&doc_id, clamped, false);
+                                }
+                                ui.label(
+                                    RichText::new(format!("/ {page_count}"))
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
+                                if ui.button("▶").clicked() && current_page < page_count {
+                                    self.navigate_to_page(&doc_id, current_page + 1, true);
+                                }
+                            });
+                        });
+
+                        theme::control_group(ui, p, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui.button("−").clicked() && dpi > 60 {
+                                    let new_dpi = (dpi - 20).max(60);
+                                    self.default_dpi = new_dpi;
+                                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                                        doc.dpi = new_dpi;
+                                    }
+                                    self.seek_and_render(&doc_id, current_page);
+                                }
+                                ui.label(
+                                    RichText::new(format!("{dpi} dpi"))
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
+                                if ui.button("+").clicked() && dpi < 240 {
+                                    let new_dpi = (dpi + 20).min(240);
+                                    self.default_dpi = new_dpi;
+                                    if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                                        doc.dpi = new_dpi;
+                                    }
+                                    self.seek_and_render(&doc_id, current_page);
+                                }
+                            });
+                        });
+
+                        theme::control_group(ui, p, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let mut search_query = self
+                                    .doc_by_id(&doc_id)
+                                    .map(|doc| doc.search_query.clone())
+                                    .unwrap_or_default();
+                                let search_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut search_query)
+                                        .hint_text("Search document...")
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(80.0),
+                                );
+                                if let Some(doc) = self.doc_by_id_mut(&doc_id) {
+                                    doc.search_query = search_query.clone();
+                                }
+                                let trigger_search = theme::icon_button(
+                                    ui,
+                                    p,
+                                    theme::Icon::Search,
+                                    "Find",
+                                    false,
+                                    "Search inside the active document",
+                                )
+                                .clicked()
+                                    || (search_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                if trigger_search {
+                                    let request_id = next_request_id();
+                                    self.pending_searches.insert(request_id, doc_id.clone());
+                                    self.doc_service
+                                        .search(request_id, doc_id.clone(), search_query, false);
+                                }
+                                if hit_count > 0 {
+                                    theme::render_badge(ui, p, &format!("{hit_count} hits"));
+                                }
+                            });
+                        });
+                    }
 
                     if !self.open_docs.is_empty() {
                         ui.separator();
-                        ui.strong(format!("Open Documents ({})", self.open_docs.len()));
+                        theme::section_label(
+                            ui,
+                            p,
+                            &format!("Open Documents ({})", self.open_docs.len()),
+                        );
                         let doc_entries: Vec<(DocId, String, String, u32, u32, bool)> = self
                             .open_docs
                             .iter()
@@ -2336,19 +2233,24 @@ impl PresenterApp {
                             })
                             .collect();
                         for (doc_id, label, hover, page, total, is_active) in doc_entries {
+                            let row_rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                            );
+                            let row_hovered = ui.rect_contains_pointer(row_rect);
                             ui.horizontal(|ui| {
                                 let row_label = format!("{label} (p.{page}/{total})");
                                 let mut text = RichText::new(row_label);
                                 if is_active {
-                                    text = text.strong();
+                                    text = text.strong().color(p.text_primary);
+                                } else {
+                                    text = text.color(p.text_muted);
                                 }
-                                // Reserve room for the close button and truncate the label to
-                                // what is left. An unbounded label here would make egui widen the
-                                // sidebar to fit long document titles, and that stretched width
-                                // is what gets persisted as the panel size.
-                                let close_space =
-                                    ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
-                                let label_width = (ui.available_width() - close_space).max(40.0);
+                                let close_col = 22.0;
+                                let label_width = (ui.available_width()
+                                    - close_col
+                                    - ui.spacing().item_spacing.x)
+                                    .max(40.0);
                                 let resp = ui
                                     .allocate_ui_with_layout(
                                         egui::vec2(label_width, ui.spacing().interact_size.y),
@@ -2368,13 +2270,22 @@ impl PresenterApp {
                                 if resp.middle_clicked() {
                                     close_id = Some(doc_id.clone());
                                 }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(close_col, ui.spacing().interact_size.y),
+                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                     |ui| {
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text("Close document")
-                                            .clicked()
+                                        if (row_hovered || is_active)
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .small()
+                                                            .color(p.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Close document")
+                                                .clicked()
                                         {
                                             close_id = Some(doc_id.clone());
                                         }
@@ -2393,19 +2304,52 @@ impl PresenterApp {
                     }) && !outline.is_empty()
                     {
                         ui.separator();
-                        ui.strong("Outline");
-                        for item in &outline {
+                        theme::section_label(ui, p, "Outline");
+                        let active_outline_idx = outline
+                            .iter()
+                            .position(|item| item.page == current_page)
+                            .or_else(|| outline.iter().rposition(|item| item.page < current_page));
+                        for (idx, item) in outline.iter().enumerate() {
+                            let is_active_section = active_outline_idx == Some(idx);
                             let indent = "  ".repeat(item.level.saturating_sub(1) as usize);
                             let label = format!("{indent}{} (p.{})", item.title, item.page);
                             let hover_label = label.clone();
-                            if ui
-                                .add(
-                                    egui::Button::selectable(current_page == item.page, label)
-                                        .truncate(),
+                            let row_frame = if is_active_section {
+                                theme::GradientSurface::accent(
+                                    p,
+                                    5,
+                                    egui::Margin::symmetric(6, 3),
                                 )
-                                .on_hover_text(hover_label)
-                                .clicked()
-                            {
+                            } else {
+                                theme::GradientSurface::transparent(
+                                    5,
+                                    egui::Margin::symmetric(8, 3),
+                                )
+                            };
+                            let resp = row_frame
+                                .show(ui, |ui| {
+                                    let text = if is_active_section {
+                                        RichText::new(label).strong().color(p.text_primary)
+                                    } else {
+                                        RichText::new(label).color(p.text_muted)
+                                    };
+                                    ui.add(
+                                        egui::Button::new(text).frame(false).truncate(),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(hover_label);
+                            if !is_active_section && item.page == current_page {
+                                let r = resp.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(r.min.x - 4.0, r.min.y + 2.0),
+                                        egui::pos2(r.min.x - 4.0, r.max.y - 2.0),
+                                    ],
+                                    egui::Stroke::new(2.0, p.accent),
+                                );
+                            }
+                            if resp.clicked() {
                                 self.navigate_to_page(&doc_id, item.page, false);
                             }
                         }
@@ -2420,7 +2364,7 @@ impl PresenterApp {
                     }) && !hits.is_empty()
                     {
                         ui.separator();
-                        ui.strong("Search Hits");
+                        theme::section_label(ui, p, "Search Hits");
                         for (idx, hit) in hits.iter().enumerate() {
                             let selected = active_hit == Some(idx);
                             let hit_label = format!("p.{}: {}", hit.page, hit.snippet);
@@ -2440,7 +2384,7 @@ impl PresenterApp {
 
                     if !self.plan.is_empty() {
                         ui.separator();
-                        ui.strong("Agent Plan");
+                        theme::section_label(ui, p, "Agent Plan");
                         for entry in &self.plan {
                             let icon = match entry.status.as_str() {
                                 "completed" => "[x]",
@@ -2453,17 +2397,18 @@ impl PresenterApp {
 
                     if !self.subagents.is_empty() {
                         ui.separator();
-                        ui.strong("Subagents");
+                        theme::section_label(ui, p, "Subagents");
                         for sub in &self.subagents {
                             let title = sub.title.as_deref().unwrap_or(&sub.session_id);
-                            ui.group(|ui| {
+                            theme::card(ui, p, |ui| {
                                 ui.label(RichText::new(title).strong());
                                 ui.label(
                                     RichText::new(format!("{} · {}", sub.session_id, sub.state))
-                                        .small(),
+                                        .small()
+                                        .color(p.text_muted),
                                 );
                                 if let Some(desc) = &sub.description {
-                                    ui.label(RichText::new(desc).small());
+                                    ui.label(RichText::new(desc).small().color(p.text_muted));
                                 }
                             });
                         }
@@ -2483,136 +2428,147 @@ impl PresenterApp {
     }
 
     fn render_center_document(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme.palette();
         let mut switch_to: Option<DocId> = None;
         let mut close_id: Option<DocId> = None;
         let mut open_another = false;
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if !self.open_docs.is_empty() {
-                let tabs: Vec<(DocId, String, String, u32, u32, bool)> = self
-                    .open_docs
-                    .iter()
-                    .map(|doc| {
-                        (
-                            doc.info.doc_id.clone(),
-                            self.tab_label(doc),
-                            doc.hover_summary(),
-                            doc.current_page,
-                            doc.info.page_count,
-                            self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
-                        )
-                    })
-                    .collect();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg_base))
+            .show(ui, |ui| {
+                if !self.open_docs.is_empty() {
+                    let tabs: Vec<(DocId, String, String, u32, u32, bool)> = self
+                        .open_docs
+                        .iter()
+                        .map(|doc| {
+                            (
+                                doc.info.doc_id.clone(),
+                                self.tab_label(doc),
+                                doc.hover_summary(),
+                                doc.current_page,
+                                doc.info.page_count,
+                                self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
+                            )
+                        })
+                        .collect();
 
-                egui::ScrollArea::horizontal()
-                    .id_salt("doc_tabs_scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for (doc_id, label, hover, page, total, is_active) in tabs {
-                                let fill = if is_active {
-                                    ui.visuals().selection.bg_fill
-                                } else {
-                                    ui.visuals().widgets.inactive.weak_bg_fill
-                                };
-                                let stroke = if is_active {
-                                    ui.visuals().selection.stroke
-                                } else {
-                                    ui.visuals().widgets.inactive.bg_stroke
-                                };
-                                egui::Frame::new()
-                                    .corner_radius(4.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 3))
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let title_text = if is_active {
-                                                RichText::new(format!("{label} ({page}/{total})"))
-                                                    .strong()
-                                                    .color(ui.visuals().strong_text_color())
-                                            } else {
-                                                RichText::new(label)
-                                            };
-                                            let tab_resp = ui
-                                                .add(egui::Button::new(title_text).frame(false))
-                                                .on_hover_text(hover);
-                                            if tab_resp.clicked() {
-                                                switch_to = Some(doc_id.clone());
-                                            }
-                                            if tab_resp.middle_clicked() {
-                                                close_id = Some(doc_id.clone());
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(RichText::new("×").small())
-                                                        .frame(false),
-                                                )
-                                                .on_hover_text("Close document")
-                                                .clicked()
-                                            {
-                                                close_id = Some(doc_id.clone());
-                                            }
-                                        });
+                    egui::Frame::new()
+                        .fill(p.bg_recessed)
+                        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("doc_tabs_scroll")
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (doc_id, label, hover, page, total, is_active) in tabs
+                                        {
+                                            theme::tab(ui, p, is_active, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let title_text = if is_active {
+                                                        RichText::new(format!(
+                                                            "{label} ({page}/{total})"
+                                                        ))
+                                                        .strong()
+                                                        .color(p.text_primary)
+                                                    } else {
+                                                        RichText::new(label).color(p.text_muted)
+                                                    };
+                                                    let tab_resp = ui
+                                                        .add(
+                                                            egui::Button::new(title_text)
+                                                                .frame(false),
+                                                        )
+                                                        .on_hover_text(hover);
+                                                    if tab_resp.clicked() {
+                                                        switch_to = Some(doc_id.clone());
+                                                    }
+                                                    if tab_resp.middle_clicked() {
+                                                        close_id = Some(doc_id.clone());
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("×")
+                                                                    .small()
+                                                                    .color(p.text_muted),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text("Close document")
+                                                        .clicked()
+                                                    {
+                                                        close_id = Some(doc_id.clone());
+                                                    }
+                                                });
+                                            });
+                                        }
+                                        if ui
+                                            .small_button("+")
+                                            .on_hover_text("Open another document...")
+                                            .clicked()
+                                        {
+                                            open_another = true;
+                                        }
                                     });
-                            }
-                            if ui
-                                .small_button("+")
-                                .on_hover_text("Open another document...")
-                                .clicked()
-                            {
-                                open_another = true;
-                            }
+                                });
                         });
-                    });
-                ui.separator();
-            }
+                }
 
-            let scroll_id = self
-                .active_doc_id
-                .as_ref()
-                .map(|id| format!("doc_viewport_{id}"))
-                .unwrap_or_else(|| "doc_viewport_empty".to_string());
-            egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
-                if let Some(doc) = self.active_doc() {
-                    if let Some(texture) = &doc.page_texture {
-                        let size = page_display_size(
-                            texture.resolution_vec2(),
-                            doc.dpi,
-                            self.pixels_per_point,
-                        );
-                        let response = ui.image((texture.id(), size));
-                        if let Some(rect) = &doc.highlight_rect {
-                            let r = response.rect;
-                            let highlight = egui::Rect::from_min_size(
-                                egui::pos2(
-                                    r.min.x + rect.x * r.width(),
-                                    r.min.y + rect.y * r.height(),
-                                ),
-                                egui::vec2(rect.width * r.width(), rect.height * r.height()),
+                let scroll_id = self
+                    .active_doc_id
+                    .as_ref()
+                    .map(|id| format!("doc_viewport_{id}"))
+                    .unwrap_or_else(|| "doc_viewport_empty".to_string());
+                egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
+                    if let Some(doc) = self.active_doc() {
+                        if let Some(texture) = &doc.page_texture {
+                            let size = page_display_size(
+                                texture.resolution_vec2(),
+                                doc.dpi,
+                                self.pixels_per_point,
                             );
-                            ui.painter().rect_stroke(
-                                highlight,
-                                2.0_f32,
-                                egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 180, 0)),
-                                egui::StrokeKind::Inside,
-                            );
+                            let response = ui.image((texture.id(), size));
+                            if let Some(rect) = &doc.highlight_rect {
+                                let r = response.rect;
+                                let highlight = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        r.min.x + rect.x * r.width(),
+                                        r.min.y + rect.y * r.height(),
+                                    ),
+                                    egui::vec2(rect.width * r.width(), rect.height * r.height()),
+                                );
+                                ui.painter().rect_stroke(
+                                    highlight,
+                                    2.0_f32,
+                                    egui::Stroke::new(2.0_f32, p.highlight),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        } else if let Some(render) = &doc.rendered_page {
+                            render_text_page(ui, &render.text, doc.dpi, p);
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Rendering {}...", doc.info.title))
+                                        .color(p.text_muted),
+                                );
+                            });
                         }
-                    } else if let Some(render) = &doc.rendered_page {
-                        render_text_page(ui, &render.text, doc.dpi);
                     } else {
                         ui.centered_and_justified(|ui| {
-                            ui.label(format!("Rendering {}...", doc.info.title));
+                            ui.label(
+                                RichText::new(
+                                    "Open a PDF, EPUB, HTML, Markdown, or text file to begin.",
+                                )
+                                .color(p.text_muted),
+                            );
                         });
                     }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Open a PDF, EPUB, HTML, Markdown, or text file to begin.");
-                    });
-                }
+                });
             });
-        });
 
         if open_another {
             self.open_file_dialog();
@@ -2625,6 +2581,7 @@ impl PresenterApp {
     }
 
     fn render_right_chat_pane(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme.palette();
         let dark_mode = self.theme.is_dark();
         let active_doc_label = self
             .active_doc()
@@ -2650,7 +2607,7 @@ impl PresenterApp {
             .default_size(390.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("ACP Chat");
+                    theme::panel_title(ui, p, "ACP Chat");
                     // Wrapping matters here: a non-wrapping right-to-left cluster is a single
                     // widget whose natural width (heading + buttons) becomes a hard width floor
                     // for the panel, so the user's resize below that floor silently snaps back.
@@ -2692,8 +2649,179 @@ impl PresenterApp {
                     }
                     None => format!("Doc: {active_doc_label}"),
                 };
-                ui.add(egui::Label::new(RichText::new(&doc_banner).small().strong()).truncate())
-                    .on_hover_text(&doc_banner);
+                ui.add(
+                    egui::Label::new(RichText::new(&doc_banner).small().color(p.text_muted))
+                        .truncate(),
+                )
+                .on_hover_text(&doc_banner);
+                ui.separator();
+                theme::section_label(ui, p, "ACP Controls");
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if theme::icon_button(
+                        ui,
+                        p,
+                        theme::Icon::Refresh,
+                        "Reconnect",
+                        false,
+                        "Reconnect the ACP agent",
+                    )
+                    .clicked()
+                    {
+                        self.connect_agent();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.agent_command)
+                            .desired_width(40.0),
+                    )
+                    .on_hover_text(
+                        "ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)",
+                    );
+                    if self.has_command("key")
+                        && theme::icon_button(
+                            ui,
+                            p,
+                            theme::Icon::Key,
+                            "Key",
+                            self.show_key_modal,
+                            "Configure session API key (/key)",
+                        )
+                        .clicked()
+                    {
+                        self.show_key_modal = !self.show_key_modal;
+                    }
+                });
+
+                for option in &self.config_options {
+                    match &option.kind {
+                        ConfigOptionKindView::Select {
+                            current_value,
+                            options,
+                        } => {
+                            let selected_label = options
+                                .iter()
+                                .find(|choice| &choice.id == current_value)
+                                .map(|choice| choice.name.clone())
+                                .unwrap_or_else(|| current_value.clone());
+                            let btn = ui
+                                .add_sized(
+                                    [150.0, 18.0],
+                                    egui::Button::new(&selected_label).truncate(),
+                                )
+                                .on_hover_text(
+                                    option
+                                        .description
+                                        .as_deref()
+                                        .unwrap_or(&option.name),
+                                );
+                            egui::Popup::menu(&btn).show(|ui| {
+                                for choice in options {
+                                    let label = match &choice.group {
+                                        Some(group) => {
+                                            format!("{group}: {}", choice.name)
+                                        }
+                                        None => choice.name.clone(),
+                                    };
+                                    let mut resp = ui.selectable_label(
+                                        &choice.id == current_value,
+                                        label,
+                                    );
+                                    if let Some(desc) = &choice.description {
+                                        resp = resp.on_hover_text(desc);
+                                    }
+                                    if resp.clicked()
+                                        && let Some(client) = &self.acp
+                                    {
+                                        client.send(AcpCommand::SetConfigOption {
+                                            config_id: option.id.clone(),
+                                            value: ConfigOptionValue::Select(
+                                                choice.id.clone(),
+                                            ),
+                                        });
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        ConfigOptionKindView::Boolean { current_value } => {
+                            let mut checked = *current_value;
+                            let mut resp = ui.checkbox(&mut checked, &option.name);
+                            if let Some(desc) = &option.description {
+                                resp = resp.on_hover_text(desc);
+                            }
+                            if resp.changed()
+                                && let Some(client) = &self.acp
+                            {
+                                client.send(AcpCommand::SetConfigOption {
+                                    config_id: option.id.clone(),
+                                    value: ConfigOptionValue::Boolean(checked),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if let Some(modes) = self.modes.clone() {
+                    let btn = ui.add_sized(
+                        [150.0, 18.0],
+                        egui::Button::new(&modes.current_mode_id).truncate(),
+                    );
+                    egui::Popup::menu(&btn).show(|ui| {
+                        for mode in &modes.available {
+                            if ui
+                                .selectable_label(mode.id == modes.current_mode_id, &mode.name)
+                                .clicked()
+                                && let Some(client) = &self.acp
+                            {
+                                client.send(AcpCommand::SetMode {
+                                    mode_id: mode.id.clone(),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(usage) = &self.usage {
+                        let usage_short = if usage.size > 0 {
+                            format!("{}k / {}k", usage.used / 1000, usage.size / 1000)
+                        } else {
+                            "0 / 0".to_string()
+                        };
+                        theme::render_badge(ui, p, &usage_short);
+                    }
+                    let theme_button = theme::icon_button(
+                        ui,
+                        p,
+                        theme::Icon::Theme,
+                        "",
+                        false,
+                        &format!("Theme: {} — click to change", self.theme.label()),
+                    );
+                    egui::Popup::menu(&theme_button).show(|ui| {
+                        for mode in ThemeMode::ALL {
+                            if ui
+                                .selectable_label(self.theme == mode, mode.label())
+                                .clicked()
+                            {
+                                self.theme = mode;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.add_sized(
+                        [80.0, 18.0],
+                        egui::Label::new(
+                            RichText::new(&self.acp_status).small().color(p.text_muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.acp_status);
+                });
+
                 ui.separator();
 
                 // Pin the composer to the bottom of the chat panel so its exact
@@ -2711,28 +2839,42 @@ impl PresenterApp {
                     .show(ui, |ui| {
                         ui.separator();
                         if !self.commands.is_empty() {
-                            egui::ScrollArea::vertical()
+                            egui::ScrollArea::horizontal()
                                 .id_salt("chat_commands_scroll")
-                                .max_height(72.0)
-                                .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         for cmd in &self.commands {
-                                            if ui
-                                                .small_button(format!("/{}", cmd.name))
-                                                .on_hover_text(&cmd.description)
-                                                .clicked()
-                                            {
-                                                self.prompt_input = format!("/{} ", cmd.name);
-                                                self.focus_prompt_input = true;
-                                            }
+                                            let chip =
+                                                theme::GradientSurface::elevated(
+                                                    p,
+                                                    12,
+                                                    egui::Margin::symmetric(8, 2),
+                                                );
+                                            chip.show(ui, |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(format!("/{}", cmd.name))
+                                                                .small()
+                                                                .color(p.text_muted),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_text(&cmd.description)
+                                                    .clicked()
+                                                {
+                                                    self.prompt_input = format!("/{} ", cmd.name);
+                                                    self.focus_prompt_input = true;
+                                                }
+                                            });
                                         }
                                     });
                                 });
                         }
 
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Context:").small());
+                            theme::inline_label(ui, p, "Context");
                             ui.selectable_value(
                                 &mut self.context_scope,
                                 ContextScope::ActiveDocument,
@@ -2859,20 +3001,20 @@ impl PresenterApp {
                                     ui.label(
                                         RichText::new("No messages for this document yet.")
                                             .small()
-                                            .weak(),
+                                            .color(p.text_muted),
                                     );
                                 }
                                 for (idx, item) in chat_items.iter().enumerate() {
                                     ui.push_id(idx, |ui| match item {
                                         ChatItem::User(text) => {
-                                            ui.group(|ui| {
-                                                ui.label(RichText::new("You").strong());
+                                            theme::card(ui, p, |ui| {
+                                                theme::inline_label(ui, p, "You");
                                                 render_chat_text(ui, text, false, dark_mode);
                                             });
                                         }
                                         ChatItem::Agent(text) => {
-                                            ui.group(|ui| {
-                                                ui.label(RichText::new("Agent").strong());
+                                            theme::card(ui, p, |ui| {
+                                                theme::inline_label(ui, p, "Agent");
                                                 render_chat_text(ui, text, false, dark_mode);
                                             });
                                         }
@@ -2882,35 +3024,24 @@ impl PresenterApp {
                                             });
                                         }
                                         ChatItem::Tool(call) => {
-                                            ui.group(|ui| {
-                                                // Wrapped on purpose: a non-wrapping row makes egui grow
-                                                // the panel to fit the widest tool title, and that stretched
-                                                // width is then persisted as the panel size, so the user's
-                                                // resize never sticks (long real-agent titles vs short mock ones).
+                                            theme::card(ui, p, |ui| {
                                                 ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        RichText::new(format!("[{}]", call.kind))
-                                                            .monospace(),
-                                                    );
-                                                    ui.label(RichText::new(&call.title).strong());
-                                                    ui.label(
-                                                        RichText::new(format!("({})", call.status))
-                                                            .small(),
-                                                    );
+                                                    theme::render_badge(ui, p, &call.kind);
+                                                    theme::render_badge(ui, p, &call.status);
                                                 });
+                                                ui.label(
+                                                    RichText::new(&call.title)
+                                                        .strong()
+                                                        .size(13.0),
+                                                );
                                                 for loc in &call.locations {
                                                     let line = loc
                                                         .line
                                                         .map(|l| format!(":{l}"))
                                                         .unwrap_or_default();
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{}{}",
-                                                            loc.path.display(),
-                                                            line
-                                                        ))
-                                                        .small(),
-                                                    );
+                                                    let full_path =
+                                                        format!("{}{}", loc.path.display(), line);
+                                                    theme::render_path_pill(ui, p, &full_path);
                                                 }
                                                 for body in &call.content {
                                                     render_chat_text(ui, body, true, dark_mode);
@@ -2927,8 +3058,12 @@ impl PresenterApp {
                                                 sender.as_deref().unwrap_or("agent"),
                                                 recipient.as_deref().unwrap_or("parent")
                                             );
-                                            ui.group(|ui| {
-                                                ui.label(RichText::new(route).small().strong());
+                                            theme::card(ui, p, |ui| {
+                                                ui.label(
+                                                    RichText::new(route)
+                                                        .size(11.0)
+                                                        .color(p.text_muted),
+                                                );
                                                 render_chat_text(ui, text, false, dark_mode);
                                             });
                                         }
@@ -2937,10 +3072,10 @@ impl PresenterApp {
                                             title,
                                             description,
                                         } => {
-                                            ui.group(|ui| {
+                                            theme::card(ui, p, |ui| {
+                                                theme::render_badge(ui, p, severity);
                                                 ui.label(
-                                                    RichText::new(format!("[{severity}] {title}"))
-                                                        .strong(),
+                                                    RichText::new(title).strong().size(13.0),
                                                 );
                                                 if let Some(desc) = description {
                                                     render_chat_text(ui, desc, true, dark_mode);
@@ -2948,6 +3083,7 @@ impl PresenterApp {
                                             });
                                         }
                                     });
+                                    ui.add_space(4.0);
                                 }
                             })
                     })
@@ -2990,6 +3126,7 @@ impl PresenterApp {
             return;
         }
         let mut open = self.show_key_modal;
+        let p = self.theme.palette();
         egui::Window::new("Session API Key")
             .open(&mut open)
             .collapsible(false)
@@ -3002,7 +3139,7 @@ impl PresenterApp {
                     .num_columns(2)
                     .spacing([8.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Provider:");
+                        theme::inline_label(ui, p, "Provider");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.api_key_provider)
                                 .hint_text("optional (e.g. anthropic, openai)")
@@ -3010,7 +3147,7 @@ impl PresenterApp {
                         );
                         ui.end_row();
 
-                        ui.label("API Key:");
+                        theme::inline_label(ui, p, "API Key");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.api_key_input)
                                 .password(true)
@@ -3057,17 +3194,26 @@ impl PresenterApp {
         let Some(req) = self.pending_permissions.first().cloned() else {
             return;
         };
+        let p = self.theme.palette();
         egui::Window::new("Permission Required")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!("Session: {}", req.session_id));
+                ui.label(
+                    RichText::new(format!("Session: {}", req.session_id))
+                        .small()
+                        .color(p.text_muted),
+                );
                 if let Some(title) = &req.tool_call.title {
                     ui.label(RichText::new(title).strong());
                 }
                 if let Some(kind) = &req.tool_call.kind {
-                    ui.label(format!("Kind: {kind}"));
+                    ui.label(
+                        RichText::new(format!("Kind: {kind}"))
+                            .small()
+                            .color(p.text_muted),
+                    );
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -3103,6 +3249,7 @@ impl PresenterApp {
         let Some(req) = self.pending_elicitations.first().cloned() else {
             return;
         };
+        let p = self.theme.palette();
         egui::Window::new("Input Requested")
             .collapsible(false)
             .resizable(false)
@@ -3114,7 +3261,7 @@ impl PresenterApp {
                 }
                 for field in &req.fields {
                     ui.horizontal(|ui| {
-                        ui.label(&field.title);
+                        ui.label(RichText::new(&field.title).color(p.text_secondary));
                         match &field.kind {
                             ElicitationFieldKind::Boolean => {
                                 let value = self
@@ -3553,6 +3700,19 @@ const SYSTEM_SANS_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
 ];
 
+/// Medium/semibold (or bold) faces used for quiet UI headings and labels. If
+/// none is available the label family falls back to the regular proportional
+/// stack.
+const SYSTEM_LABEL_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
+    "/usr/share/fonts/google-noto/NotoSans-Medium.ttf",
+    "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-Medium.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+];
+
 /// Baseline UI zoom. egui ≥ 0.34 shapes and hints text properly, so the native
 /// scale already renders crisply: 1 pt of text becomes 1 px, and the document
 /// DPI slider maps one-to-one onto page pixels. Raise this (or use egui's
@@ -3589,16 +3749,18 @@ enum TextBlock {
 /// with light structure instead of a monospace wall of text: headings keep
 /// their size, paragraphs wrap at the viewport, and everything stays
 /// selectable so copying still works.
-fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32) {
+fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32, p: Palette) {
     if text.trim().is_empty() {
-        ui.label(RichText::new("(blank page)").italics().weak());
+        ui.label(RichText::new("(blank page)").italics().color(p.text_muted));
         return;
     }
 
     let scale = (dpi.clamp(60, 240) as f32) / 120.0;
-    let body_size = 14.0 * scale;
+    let body_size = 15.0 * scale;
+    let body_line = body_size * 1.65;
     let mono_size = 13.0 * scale;
-    let page_width = (620.0 * scale).min(ui.available_width()).max(200.0);
+    let mono_line = mono_size * 1.55;
+    let page_width = (660.0 * scale).min(ui.available_width()).max(200.0);
     let side_pad = ((ui.available_width() - page_width) * 0.5).max(0.0);
 
     ui.horizontal(|ui| {
@@ -3607,8 +3769,8 @@ fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32) {
         }
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(
-                (24.0 * scale).round() as i8,
-                (18.0 * scale).round() as i8,
+                (28.0 * scale).round() as i8,
+                (22.0 * scale).round() as i8,
             ))
             .show(ui, |ui| {
                 ui.set_max_width(page_width);
@@ -3616,48 +3778,66 @@ fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32) {
                     match block {
                         TextBlock::Heading { level, text } => {
                             let size = match level {
-                                1 => 24.0,
-                                2 => 20.0,
-                                3 => 17.0,
-                                _ => 15.0,
+                                1 => 25.0,
+                                2 => 21.0,
+                                3 => 18.0,
+                                _ => 16.0,
                             } * scale;
-                            ui.add_space(6.0 * scale);
+                            ui.add_space(8.0 * scale);
                             ui.add(
-                                egui::Label::new(RichText::new(text).strong().size(size))
-                                    .selectable(true)
-                                    .wrap(),
+                                egui::Label::new(theme::reading_job(
+                                    &text,
+                                    theme::label_font(size),
+                                    p.text_primary,
+                                    size * 1.3,
+                                ))
+                                .selectable(true)
+                                .wrap(),
                             );
-                            ui.add_space(2.0 * scale);
+                            ui.add_space(3.0 * scale);
                         }
                         TextBlock::Rule => {
-                            ui.add_space(4.0 * scale);
+                            ui.add_space(6.0 * scale);
                             ui.separator();
-                            ui.add_space(4.0 * scale);
+                            ui.add_space(6.0 * scale);
                         }
                         TextBlock::Paragraph(text) => {
                             ui.add(
-                                egui::Label::new(RichText::new(text).size(body_size))
-                                    .selectable(true)
-                                    .wrap(),
+                                egui::Label::new(theme::reading_job(
+                                    &text,
+                                    egui::FontId::proportional(body_size),
+                                    p.text_primary,
+                                    body_line,
+                                ))
+                                .selectable(true)
+                                .wrap(),
                             );
-                            ui.add_space(8.0 * scale);
+                            ui.add_space(10.0 * scale);
                         }
                         TextBlock::List(items) => {
                             for item in items {
                                 ui.add(
-                                    egui::Label::new(RichText::new(item).size(body_size))
-                                        .selectable(true)
-                                        .wrap(),
+                                    egui::Label::new(theme::reading_job(
+                                        &item,
+                                        egui::FontId::proportional(body_size),
+                                        p.text_primary,
+                                        body_line,
+                                    ))
+                                    .selectable(true)
+                                    .wrap(),
                                 );
                             }
-                            ui.add_space(8.0 * scale);
+                            ui.add_space(10.0 * scale);
                         }
                         TextBlock::Lines(lines) => {
                             for line in lines {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(line).monospace().size(mono_size),
-                                    )
+                                    egui::Label::new(theme::reading_job(
+                                        &line,
+                                        egui::FontId::monospace(mono_size),
+                                        p.text_primary,
+                                        mono_line,
+                                    ))
                                     .selectable(true),
                                 );
                             }
@@ -3854,8 +4034,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     install_system_sans_font(&mut fonts, SYSTEM_SANS_CANDIDATES);
     ensure_proportional_hack_fallback(&mut fonts);
+    install_label_font(&mut fonts, SYSTEM_LABEL_CANDIDATES);
     let hinting_target = crisp_hinting_target();
-    for name in ["Hack", "Ubuntu-Light"] {
+    for name in ["Hack", "Ubuntu-Light", "SystemSans", "SystemLabel"] {
         if let Some(data) = fonts.font_data.get_mut(name) {
             std::sync::Arc::make_mut(data).tweak.hinting_target = hinting_target;
         }
@@ -3863,14 +4044,62 @@ pub fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
     ctx.set_zoom_factor(UI_ZOOM_FACTOR);
 
+    let label_family = egui::FontFamily::Name(theme::LABEL_FAMILY.into());
     ctx.global_style_mut(|style| {
         style
             .text_styles
-            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
         style
             .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::new(15.0, label_family));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.interact_size.y = 24.0;
     });
+}
+
+fn install_label_font<'a>(
+    fonts: &mut egui::FontDefinitions,
+    candidates: &[&'a str],
+) -> Option<&'a str> {
+    let loaded = candidates.iter().find_map(|&candidate| {
+        let bytes = std::fs::read(candidate).ok()?;
+        (!bytes.is_empty()).then_some((candidate, bytes))
+    });
+    let mut family = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some((path, bytes)) = loaded {
+        let tweak = egui::FontTweak {
+            hinting_target: crisp_hinting_target(),
+            ..Default::default()
+        };
+        fonts.font_data.insert(
+            "SystemLabel".to_string(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes).tweak(tweak)),
+        );
+        family.insert(0, "SystemLabel".to_string());
+        tracing::debug!(font_path = path, "Loaded system label font");
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(theme::LABEL_FAMILY.into()), family);
+        Some(path)
+    } else {
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(theme::LABEL_FAMILY.into()), family);
+        None
+    }
 }
 
 fn install_system_sans_font<'a>(
