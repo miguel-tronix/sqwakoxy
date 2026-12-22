@@ -527,7 +527,11 @@ pub fn card<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     GradientSurface::elevated(p, 6, Margin::same(6))
-        .show(ui, add_contents)
+        .show(ui, |ui| {
+            let target_w = (ui.available_width() - 12.0).max(40.0);
+            ui.set_min_width(target_w);
+            add_contents(ui)
+        })
         .inner
 }
 
@@ -573,6 +577,7 @@ pub fn render_path_pill(ui: &mut egui::Ui, p: Palette, full_path: &str) {
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.set_max_width(max_w);
+            ui.set_min_width(max_w);
             ui.add(
                 egui::Label::new(
                     RichText::new(full_path)

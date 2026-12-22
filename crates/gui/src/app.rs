@@ -1986,7 +1986,7 @@ impl PresenterApp {
             .show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = TOOLBAR_HEIGHT;
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     let docs_label = if self.open_docs.is_empty() {
                         "Docs".to_string()
                     } else {
@@ -2005,24 +2005,19 @@ impl PresenterApp {
                         self.show_left_sidebar = !self.show_left_sidebar;
                     }
 
-                    let right_width = ui.available_width().max(420.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(right_width, TOOLBAR_HEIGHT),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let chat_resp = theme::icon_button(
-                                ui,
-                                p,
-                                theme::Icon::Chat,
-                                "ACP Chat",
-                                self.show_chat_pane,
-                                "Show or hide the ACP chat and controls panel",
-                            );
-                            if chat_resp.clicked() {
-                                self.show_chat_pane = !self.show_chat_pane;
-                            }
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let chat_resp = theme::icon_button(
+                            ui,
+                            p,
+                            theme::Icon::Chat,
+                            "ACP Chat",
+                            self.show_chat_pane,
+                            "Show or hide the ACP chat and controls panel",
+                        );
+                        if chat_resp.clicked() {
+                            self.show_chat_pane = !self.show_chat_pane;
+                        }
+                    });
                 });
             });
     }
@@ -2063,19 +2058,26 @@ impl PresenterApp {
                     ui.separator();
                     theme::section_label(ui, p, "Document Controls");
 
-                    if ui.button("Open Doc...").clicked() {
+                    if ui
+                        .add_sized(
+                            [ui.available_width().max(40.0), TOOLBAR_HEIGHT],
+                            egui::Button::new("Open Doc..."),
+                        )
+                        .clicked()
+                    {
                         self.open_file_dialog();
                     }
 
                     theme::control_group(ui, p, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
+                            let url_w = (ui.available_width() - 78.0).max(60.0);
                             let url_response = ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.url_input)
                                         .hint_text("https://…")
                                         .frame(egui::Frame::NONE)
-                                        .desired_width(80.0),
+                                        .desired_width(url_w),
                                 )
                                 .on_hover_text(
                                     "Load a web page: it is rendered on the canvas and the URL is \
@@ -2178,11 +2180,14 @@ impl PresenterApp {
                                     .doc_by_id(&doc_id)
                                     .map(|doc| doc.search_query.clone())
                                     .unwrap_or_default();
+                                let badge_reserve = if hit_count > 0 { 52.0 } else { 0.0 };
+                                let search_w =
+                                    (ui.available_width() - 76.0 - badge_reserve).max(60.0);
                                 let search_resp = ui.add(
                                     egui::TextEdit::singleline(&mut search_query)
                                         .hint_text("Search document...")
                                         .frame(egui::Frame::NONE)
-                                        .desired_width(80.0),
+                                        .desired_width(search_w),
                                 );
                                 if let Some(doc) = self.doc_by_id_mut(&doc_id) {
                                     doc.search_query = search_query.clone();
@@ -2256,7 +2261,8 @@ impl PresenterApp {
                                         egui::vec2(label_width, ui.spacing().interact_size.y),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.add(
+                                            ui.add_sized(
+                                                [label_width, ui.spacing().interact_size.y],
                                                 egui::Button::selectable(is_active, text)
                                                     .truncate(),
                                             )
@@ -2326,14 +2332,17 @@ impl PresenterApp {
                                     egui::Margin::symmetric(8, 3),
                                 )
                             };
+                            let target_w = (ui.available_width() - 16.0).max(40.0);
                             let resp = row_frame
                                 .show(ui, |ui| {
+                                    ui.set_min_width(target_w);
                                     let text = if is_active_section {
                                         RichText::new(label).strong().color(p.text_primary)
                                     } else {
                                         RichText::new(label).color(p.text_muted)
                                     };
-                                    ui.add(
+                                    ui.add_sized(
+                                        [target_w, ui.spacing().interact_size.y],
                                         egui::Button::new(text).frame(false).truncate(),
                                     )
                                 })
@@ -2369,8 +2378,12 @@ impl PresenterApp {
                             let selected = active_hit == Some(idx);
                             let hit_label = format!("p.{}: {}", hit.page, hit.snippet);
                             let hover_hit = hit_label.clone();
+                            let hit_w = ui.available_width().max(40.0);
                             if ui
-                                .add(egui::Button::selectable(selected, hit_label).truncate())
+                                .add_sized(
+                                    [hit_w, ui.spacing().interact_size.y],
+                                    egui::Button::selectable(selected, hit_label).truncate(),
+                                )
                                 .on_hover_text(hover_hit)
                                 .clicked()
                             {
@@ -2671,14 +2684,17 @@ impl PresenterApp {
                     {
                         self.connect_agent();
                     }
+                    let has_key = self.has_command("key");
+                    let key_reserve = if has_key { 68.0 } else { 0.0 };
+                    let cmd_w = (ui.available_width() - key_reserve - 6.0).max(40.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.agent_command)
-                            .desired_width(40.0),
+                            .desired_width(cmd_w),
                     )
                     .on_hover_text(
                         "ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)",
                     );
-                    if self.has_command("key")
+                    if has_key
                         && theme::icon_button(
                             ui,
                             p,
@@ -2706,7 +2722,7 @@ impl PresenterApp {
                                 .unwrap_or_else(|| current_value.clone());
                             let btn = ui
                                 .add_sized(
-                                    [150.0, 18.0],
+                                    [ui.available_width().max(80.0), TOOLBAR_HEIGHT],
                                     egui::Button::new(&selected_label).truncate(),
                                 )
                                 .on_hover_text(
@@ -2764,7 +2780,7 @@ impl PresenterApp {
 
                 if let Some(modes) = self.modes.clone() {
                     let btn = ui.add_sized(
-                        [150.0, 18.0],
+                        [ui.available_width().max(80.0), TOOLBAR_HEIGHT],
                         egui::Button::new(&modes.current_mode_id).truncate(),
                     );
                     egui::Popup::menu(&btn).show(|ui| {
