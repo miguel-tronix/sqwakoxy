@@ -2206,8 +2206,12 @@ impl PresenterApp {
                                 if trigger_search {
                                     let request_id = next_request_id();
                                     self.pending_searches.insert(request_id, doc_id.clone());
-                                    self.doc_service
-                                        .search(request_id, doc_id.clone(), search_query, false);
+                                    self.doc_service.search(
+                                        request_id,
+                                        doc_id.clone(),
+                                        search_query,
+                                        false,
+                                    );
                                 }
                                 if hit_count > 0 {
                                     theme::render_badge(ui, p, &format!("{hit_count} hits"));
@@ -2278,7 +2282,9 @@ impl PresenterApp {
                                 }
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(close_col, ui.spacing().interact_size.y),
-                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
                                     |ui| {
                                         if (row_hovered || is_active)
                                             && ui
@@ -2321,11 +2327,7 @@ impl PresenterApp {
                             let label = format!("{indent}{} (p.{})", item.title, item.page);
                             let hover_label = label.clone();
                             let row_frame = if is_active_section {
-                                theme::GradientSurface::accent(
-                                    p,
-                                    5,
-                                    egui::Margin::symmetric(6, 3),
-                                )
+                                theme::GradientSurface::accent(p, 5, egui::Margin::symmetric(6, 3))
                             } else {
                                 theme::GradientSurface::transparent(
                                     5,
@@ -2475,8 +2477,7 @@ impl PresenterApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        for (doc_id, label, hover, page, total, is_active) in tabs
-                                        {
+                                        for (doc_id, label, hover, page, total, is_active) in tabs {
                                             theme::tab(ui, p, is_active, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2688,8 +2689,7 @@ impl PresenterApp {
                     let key_reserve = if has_key { 68.0 } else { 0.0 };
                     let cmd_w = (ui.available_width() - key_reserve - 6.0).max(40.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.agent_command)
-                            .desired_width(cmd_w),
+                        egui::TextEdit::singleline(&mut self.agent_command).desired_width(cmd_w),
                     )
                     .on_hover_text(
                         "ACP agent command (override startup default with DEFAULT_SQWAKOX_ACP)",
@@ -2726,10 +2726,7 @@ impl PresenterApp {
                                     egui::Button::new(&selected_label).truncate(),
                                 )
                                 .on_hover_text(
-                                    option
-                                        .description
-                                        .as_deref()
-                                        .unwrap_or(&option.name),
+                                    option.description.as_deref().unwrap_or(&option.name),
                                 );
                             egui::Popup::menu(&btn).show(|ui| {
                                 for choice in options {
@@ -2739,10 +2736,8 @@ impl PresenterApp {
                                         }
                                         None => choice.name.clone(),
                                     };
-                                    let mut resp = ui.selectable_label(
-                                        &choice.id == current_value,
-                                        label,
-                                    );
+                                    let mut resp =
+                                        ui.selectable_label(&choice.id == current_value, label);
                                     if let Some(desc) = &choice.description {
                                         resp = resp.on_hover_text(desc);
                                     }
@@ -2751,9 +2746,7 @@ impl PresenterApp {
                                     {
                                         client.send(AcpCommand::SetConfigOption {
                                             config_id: option.id.clone(),
-                                            value: ConfigOptionValue::Select(
-                                                choice.id.clone(),
-                                            ),
+                                            value: ConfigOptionValue::Select(choice.id.clone()),
                                         });
                                         ui.close();
                                     }
@@ -2861,12 +2854,11 @@ impl PresenterApp {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         for cmd in &self.commands {
-                                            let chip =
-                                                theme::GradientSurface::elevated(
-                                                    p,
-                                                    12,
-                                                    egui::Margin::symmetric(8, 2),
-                                                );
+                                            let chip = theme::GradientSurface::elevated(
+                                                p,
+                                                12,
+                                                egui::Margin::symmetric(8, 2),
+                                            );
                                             chip.show(ui, |ui| {
                                                 if ui
                                                     .add(
@@ -3046,9 +3038,7 @@ impl PresenterApp {
                                                     theme::render_badge(ui, p, &call.status);
                                                 });
                                                 ui.label(
-                                                    RichText::new(&call.title)
-                                                        .strong()
-                                                        .size(13.0),
+                                                    RichText::new(&call.title).strong().size(13.0),
                                                 );
                                                 for loc in &call.locations {
                                                     let line = loc
@@ -3090,9 +3080,7 @@ impl PresenterApp {
                                         } => {
                                             theme::card(ui, p, |ui| {
                                                 theme::render_badge(ui, p, severity);
-                                                ui.label(
-                                                    RichText::new(title).strong().size(13.0),
-                                                );
+                                                ui.label(RichText::new(title).strong().size(13.0));
                                                 if let Some(desc) = description {
                                                     render_chat_text(ui, desc, true, dark_mode);
                                                 }
@@ -4071,9 +4059,10 @@ pub fn configure_fonts(ctx: &egui::Context) {
         style
             .text_styles
             .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::new(15.0, label_family));
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(15.0, label_family),
+        );
         style
             .text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));

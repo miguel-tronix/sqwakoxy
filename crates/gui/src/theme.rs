@@ -211,9 +211,7 @@ fn rounded_gradient_mesh(
     }
     let color_at = |y: f32| {
         let t = ((y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-        let lerp = |a: u8, b: u8| {
-            (a as f32 + (b as f32 - a as f32) * t).round() as u8
-        };
+        let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
         Color32::from_rgba_premultiplied(
             lerp(top[0], bottom[0]),
             lerp(top[1], bottom[1]),
@@ -222,8 +220,11 @@ fn rounded_gradient_mesh(
         )
     };
 
-    let r = (corner_radius.nw.max(corner_radius.ne).max(corner_radius.sw).max(corner_radius.se)
-        as f32)
+    let r = (corner_radius
+        .nw
+        .max(corner_radius.ne)
+        .max(corner_radius.sw)
+        .max(corner_radius.se) as f32)
         .min(rect.width() * 0.5)
         .min(rect.height() * 0.5);
     let steps = 4;
@@ -231,20 +232,11 @@ fn rounded_gradient_mesh(
     let add_arc = |cx: f32, cy: f32, start: f32, end: f32, pts: &mut Vec<egui::Pos2>| {
         for i in 0..=steps {
             let angle = start + (end - start) * (i as f32 / steps as f32);
-            pts.push(egui::pos2(
-                cx + r * angle.cos(),
-                cy + r * angle.sin(),
-            ));
+            pts.push(egui::pos2(cx + r * angle.cos(), cy + r * angle.sin()));
         }
     };
     use std::f32::consts::PI;
-    add_arc(
-        rect.min.x + r,
-        rect.min.y + r,
-        PI,
-        1.5 * PI,
-        &mut perimeter,
-    );
+    add_arc(rect.min.x + r, rect.min.y + r, PI, 1.5 * PI, &mut perimeter);
     add_arc(
         rect.max.x - r,
         rect.min.y + r,
@@ -259,13 +251,7 @@ fn rounded_gradient_mesh(
         0.5 * PI,
         &mut perimeter,
     );
-    add_arc(
-        rect.min.x + r,
-        rect.max.y - r,
-        0.5 * PI,
-        PI,
-        &mut perimeter,
-    );
+    add_arc(rect.min.x + r, rect.max.y - r, 0.5 * PI, PI, &mut perimeter);
 
     mesh.vertices.push(egui::epaint::Vertex::untextured(
         rect.center(),
@@ -355,9 +341,7 @@ impl GradientSurface {
         add_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<R> {
         let bg_idx = ui.painter().add(egui::Shape::Noop);
-        let shadow_idx = self
-            .shadow
-            .map(|_| ui.painter().add(egui::Shape::Noop));
+        let shadow_idx = self.shadow.map(|_| ui.painter().add(egui::Shape::Noop));
 
         let border_w = if self.stroke.width > 0.0 {
             self.stroke.width.ceil() as i8
@@ -378,12 +362,8 @@ impl GradientSurface {
                 ui.painter()
                     .set(idx, shadow.as_shape(widget_rect, self.corner_radius));
             }
-            let mesh = rounded_gradient_mesh(
-                widget_rect,
-                self.top,
-                self.bottom,
-                self.corner_radius,
-            );
+            let mesh =
+                rounded_gradient_mesh(widget_rect, self.top, self.bottom, self.corner_radius);
             ui.painter().set(bg_idx, egui::Shape::Mesh(mesh.into()));
             if self.stroke.width > 0.0 {
                 ui.painter().rect_stroke(
@@ -521,11 +501,7 @@ pub fn reading_job(
 }
 
 /// Elevated card surface with a subtle vertical gradient and top highlight.
-pub fn card<R>(
-    ui: &mut egui::Ui,
-    p: Palette,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
+pub fn card<R>(ui: &mut egui::Ui, p: Palette, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     GradientSurface::elevated(p, 6, Margin::same(6))
         .show(ui, |ui| {
             let target_w = (ui.available_width() - 12.0).max(40.0);
@@ -540,11 +516,7 @@ pub fn paint_top_highlight(ui: &egui::Ui, rect: egui::Rect, p: Palette) {
     paint_top_highlight_color(ui.painter(), rect, p.top_highlight);
 }
 
-fn paint_top_highlight_color(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    color: Color32,
-) {
+fn paint_top_highlight_color(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
     let y = rect.min.y + 1.0;
     painter.line_segment(
         [
@@ -563,7 +535,13 @@ pub fn render_badge(ui: &mut egui::Ui, p: Palette, text: &str) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(label_job(text, 10.5, p.text_muted, 0.2, 14.0)));
+            ui.add(egui::Label::new(label_job(
+                text,
+                10.5,
+                p.text_muted,
+                0.2,
+                14.0,
+            )));
         });
 }
 
@@ -626,10 +604,8 @@ pub fn icon_button(
         } else {
             gap + galley.size().x
         };
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, TOOLBAR_HEIGHT),
-        egui::Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, TOOLBAR_HEIGHT), egui::Sense::click());
     let hovered = response.hovered();
     let (top, bottom) = if active {
         (p.accent_gradient_top, p.accent_gradient_bottom)
@@ -645,13 +621,7 @@ pub fn icon_button(
     } else {
         p.border_subtle
     };
-    paint_rounded_gradient(
-        ui.painter(),
-        rect,
-        top,
-        bottom,
-        CornerRadius::same(5),
-    );
+    paint_rounded_gradient(ui.painter(), rect, top, bottom, CornerRadius::same(5));
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(5),
@@ -684,12 +654,7 @@ pub fn icon_button(
     }
 }
 
-fn paint_icon(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    icon: Icon,
-    color: Color32,
-) {
+fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     let pt = |x: f32, y: f32| {
         egui::pos2(
@@ -744,10 +709,7 @@ fn paint_icon(
                 painter.line_segment(
                     [
                         end,
-                        egui::pos2(
-                            end.x + head * angle.cos(),
-                            end.y + head * angle.sin(),
-                        ),
+                        egui::pos2(end.x + head * angle.cos(), end.y + head * angle.sin()),
                     ],
                     stroke,
                 );

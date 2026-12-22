@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use agent_client_protocol::Client;
 use agent_client_protocol::UntypedMessage;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -15,7 +16,6 @@ use agent_client_protocol::v1::schema::{
     TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     ToolKind, WaitForTerminalExitRequest,
 };
-use agent_client_protocol::Client;
 use serde_json::{Value, json};
 use sqwakvox_acp::doc::{
     CloseParams, GetTextParams, LoadParams, PageFormat, Rect, SearchParams, SeekParams,

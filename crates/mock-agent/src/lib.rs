@@ -30,9 +30,7 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
-use agent_client_protocol::{
-    Agent, Client, Stdio, on_receive_notification, on_receive_request,
-};
+use agent_client_protocol::{Agent, Client, Stdio, on_receive_notification, on_receive_request};
 use serde_json::Value;
 
 const VALID_MODES: &[&str] = &["ask", "edit", "review"];
@@ -345,8 +343,7 @@ async fn handle_prompt(
     }
     if lower.contains("seek") {
         let target_page = parse_page_number(&lower).unwrap_or(2);
-        return flows::run_seek_flow(connection, &session_id, doc_meta.as_ref(), target_page)
-            .await;
+        return flows::run_seek_flow(connection, &session_id, doc_meta.as_ref(), target_page).await;
     }
 
     // 3. Default / "plan" flow: plan + tool call + streamed answer + usage.
