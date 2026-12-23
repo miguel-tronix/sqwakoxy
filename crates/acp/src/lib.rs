@@ -13,6 +13,7 @@
 //!   agent.
 
 pub mod bridge;
+mod bridge_helpers;
 pub mod convert;
 pub mod doc;
 pub mod event;
