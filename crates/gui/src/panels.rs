@@ -90,13 +90,23 @@ impl PresenterApp {
                     ui.separator();
                     theme::section_label(ui, p, "Document Controls");
 
-                    if ui
-                        .add_sized(
+                    let open_clicked = if let Some(tex) = theme::folder_icon_texture(ui.ctx()) {
+                        theme::texture_icon_button(
+                            ui,
+                            p,
+                            &tex,
+                            ui.available_width().max(40.0),
+                            "Open document...",
+                        )
+                        .clicked()
+                    } else {
+                        ui.add_sized(
                             [ui.available_width().max(40.0), TOOLBAR_HEIGHT],
                             egui::Button::new("Open Doc..."),
                         )
                         .clicked()
-                    {
+                    };
+                    if open_clicked {
                         self.open_file_dialog();
                     }
 
@@ -604,6 +614,27 @@ impl PresenterApp {
                             });
                         }
                     } else {
+                        if let Some(bg_tex) = theme::folder_bg_texture(ui.ctx()) {
+                            let rect = ui.available_rect_before_wrap();
+                            let side = (rect.width().min(rect.height()) * 0.65).clamp(120.0, 640.0);
+                            let bg_rect =
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+                            let tint = egui::Color32::from_rgba_unmultiplied(
+                                p.text_muted.r(),
+                                p.text_muted.g(),
+                                p.text_muted.b(),
+                                36,
+                            );
+                            ui.painter().image(
+                                bg_tex.id(),
+                                bg_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                tint,
+                            );
+                        }
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new(
