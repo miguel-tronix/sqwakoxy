@@ -1,6 +1,7 @@
 //! Entry point for the Sqwakvox XFCE Rust GUI Presenter.
 
 mod app;
+mod theme;
 
 use std::path::PathBuf;
 
