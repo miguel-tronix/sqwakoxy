@@ -654,12 +654,14 @@ pub fn icon_button(
     }
 }
 
-/// Decode a PNG into a cached white-alpha mask texture so it can be tinted for any theme.
-fn load_masked_png_texture(
+/// Decode a PNG into a cached texture, optionally converting it to a
+/// white-alpha mask so it can be tinted for any theme.
+fn load_png_texture(
     ctx: &egui::Context,
     cache_key: &str,
     tex_name: &str,
     bytes: &[u8],
+    mask_to_white: bool,
 ) -> Option<egui::TextureHandle> {
     let id = egui::Id::NULL.with(cache_key);
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
@@ -668,10 +670,12 @@ fn load_masked_png_texture(
     let handle = eframe::icon_data::from_png_bytes(bytes)
         .ok()
         .map(|mut icon| {
-            for px in icon.rgba.chunks_exact_mut(4) {
-                px[0] = 255;
-                px[1] = 255;
-                px[2] = 255;
+            if mask_to_white {
+                for px in icon.rgba.chunks_exact_mut(4) {
+                    px[0] = 255;
+                    px[1] = 255;
+                    px[2] = 255;
+                }
             }
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [icon.width as usize, icon.height as usize],
@@ -683,24 +687,26 @@ fn load_masked_png_texture(
     handle
 }
 
-/// Load and cache the embedded 64×64 folder icon texture as a white-alpha mask.
+/// Load and cache `icons/folder_emphasis.png` for the document load button.
 pub fn folder_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    load_masked_png_texture(
+    load_png_texture(
         ctx,
-        "sqwakoxy_folder_icon_tex",
-        "folder_icon",
-        include_bytes!("../assets/folder-64.png"),
+        "sqwakoxy_folder_emphasis_tex",
+        "folder_emphasis",
+        include_bytes!("../../../icons/folder_emphasis.png"),
+        true,
     )
 }
 
 /// Load and cache the original full-resolution folder artwork for the empty
 /// document panel background.
 pub fn folder_bg_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    load_masked_png_texture(
+    load_png_texture(
         ctx,
         "sqwakoxy_folder_bg_tex",
         "folder_bg",
         include_bytes!("../../../icons/folder.png"),
+        true,
     )
 }
 
