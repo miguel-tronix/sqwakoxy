@@ -1,6 +1,7 @@
     use std::fs;
     use super::*;
     use super::tests_doc::*;
+    use sqwakvox_acp::DocRequest;
 
     #[test]
     fn agent_get_text_request_answers_with_the_page_range() {

@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+#[cfg(test)]
 use serde_json::Value;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use sqwakvox_acp::doc as acp_doc;
 use sqwakvox_acp::{
-    AcpClient, AgentConfig, CommandView, ConfigOptionKindView, ConfigOptionView, ContextScope, DocRequest, ElicitationRequestView, ModesView,
+    AcpClient, AgentConfig, CommandView, ConfigOptionKindView, ConfigOptionView, ContextScope,  ElicitationRequestView, ModesView,
     PermissionRequestView, PlanEntryView, RectView, SubagentView,
     ToolCallUpdateView, ToolCallView, UsageView,
 };
