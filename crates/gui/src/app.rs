@@ -246,6 +246,8 @@ pub struct PresenterApp {
     elicitation_values: BTreeMap<String, String>,
     elicitation_bools: BTreeMap<String, bool>,
     show_key_modal: bool,
+    show_url_modal: bool,
+    focus_url_input: bool,
     api_key_provider: String,
     api_key_input: String,
     #[cfg(test)]
@@ -317,6 +319,8 @@ impl PresenterApp {
             elicitation_values: BTreeMap::new(),
             elicitation_bools: BTreeMap::new(),
             show_key_modal: false,
+            show_url_modal: false,
+            focus_url_input: false,
             api_key_provider: String::new(),
             api_key_input: String::new(),
             #[cfg(test)]
@@ -891,6 +895,7 @@ impl eframe::App for PresenterApp {
         self.render_center_document(ui);
         let ctx = ui.ctx();
         self.render_key_modal(ctx);
+        self.render_url_modal(ctx);
         self.render_permission_modal(ctx);
         self.render_elicitation_modal(ctx);
     }

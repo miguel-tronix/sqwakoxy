@@ -87,62 +87,51 @@ impl PresenterApp {
                     ui.separator();
                     theme::section_label(ui, p, "Document Controls");
 
-                    let open_clicked = if let Some(tex) = theme::folder_icon_texture(ui.ctx()) {
-                        theme::texture_icon_button(
-                            ui,
-                            p,
-                            &tex,
-                            ui.available_width().max(40.0),
-                            "Open document...",
-                        )
-                        .clicked()
-                    } else {
-                        ui.add_sized(
-                            [ui.available_width().max(40.0), TOOLBAR_HEIGHT],
-                            egui::Button::new("Open Doc..."),
-                        )
-                        .clicked()
-                    };
+                    let mut open_clicked = false;
+                    let mut web_clicked = false;
+                    ui.horizontal(|ui| {
+                        let slot_size = theme::five_slot_size(ui);
+                        open_clicked = if let Some(tex) = theme::folder_icon_texture(ui.ctx()) {
+                            theme::texture_icon_button(
+                                ui,
+                                p,
+                                &tex,
+                                slot_size,
+                                false,
+                                "Open document...",
+                            )
+                            .clicked()
+                        } else {
+                            ui.add_sized(slot_size, egui::Button::new("Open"))
+                                .clicked()
+                        };
+                        web_clicked = if let Some(tex) = theme::web_icon_texture(ui.ctx()) {
+                            theme::texture_icon_button(
+                                ui,
+                                p,
+                                &tex,
+                                slot_size,
+                                self.show_url_modal,
+                                "Open web page...",
+                            )
+                            .clicked()
+                        } else {
+                            ui.add_sized(slot_size, egui::Button::new("Web"))
+                                .clicked()
+                        };
+                        for _ in 0..3 {
+                            theme::empty_slot(ui, p, slot_size);
+                        }
+                    });
                     if open_clicked {
                         self.open_file_dialog();
                     }
-
-                    theme::control_group(ui, p, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let url_w = (ui.available_width() - 78.0).max(60.0);
-                            let url_response = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.url_input)
-                                        .hint_text("https://…")
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(url_w),
-                                )
-                                .on_hover_text(
-                                    "Load a web page: it is rendered on the canvas and the URL is \
-                                     shared with the ACP agent as prompt context",
-                                );
-                            let enter_pressed =
-                                ui.input(|input| input.key_pressed(egui::Key::Enter));
-                            let submit_url = theme::icon_button(
-                                ui,
-                                p,
-                                theme::Icon::Load,
-                                "Load",
-                                false,
-                                "Load the URL in the document viewer",
-                            )
-                            .clicked()
-                                || (enter_pressed
-                                    && (url_response.has_focus() || url_response.lost_focus()));
-                            if submit_url {
-                                let raw = self.url_input.trim().to_string();
-                                if !raw.is_empty() {
-                                    self.load_url(&raw);
-                                }
-                            }
-                        });
-                    });
+                    if web_clicked {
+                        self.show_url_modal = !self.show_url_modal;
+                        if self.show_url_modal {
+                            self.focus_url_input = true;
+                        }
+                    }
 
                     let active_snapshot = self.active_doc().map(|doc| {
                         (

@@ -698,6 +698,59 @@ pub fn folder_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     )
 }
 
+/// Load and cache `icons/web_emphasis.png` for the web URL modal button.
+pub fn web_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_web_emphasis_tex",
+        "web_emphasis",
+        include_bytes!("../../../icons/web_emphasis.png"),
+        true,
+    )
+}
+
+/// Load and cache `icons/fin_expert.png` for the financial expert slot.
+pub fn fin_expert_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_fin_expert_tex",
+        "fin_expert",
+        include_bytes!("../../../icons/fin_expert.png"),
+        true,
+    )
+}
+
+/// Load and cache `crates/gui/assets/swe_expert.png` for the SWE expert slot.
+pub fn swe_expert_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_swe_expert_tex",
+        "swe_expert",
+        include_bytes!("../assets/swe_expert.png"),
+        true,
+    )
+}
+
+/// Compute the uniform slot size for a 5-slot icon row spanning the current panel width.
+pub fn five_slot_size(ui: &egui::Ui) -> egui::Vec2 {
+    let gap = ui.spacing().item_spacing.x;
+    let slot_w = ((ui.available_width() - gap * 4.0) / 5.0).max(28.0);
+    let slot_h = slot_w.clamp(34.0, 44.0);
+    egui::vec2(slot_w, slot_h)
+}
+
+/// Render an empty recessed placeholder slot in a 5-slot icon row.
+pub fn empty_slot(ui: &mut egui::Ui, p: Palette, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        p.bg_recessed,
+        Stroke::new(1.0, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// Load and cache the original full-resolution folder artwork for the empty
 /// document panel background.
 pub fn folder_bg_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -710,23 +763,27 @@ pub fn folder_bg_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     )
 }
 
-/// Full-width (or fixed-width) glossy icon-only button using a raster texture.
+/// Glossy icon-only button using a raster texture at the given size.
 pub fn texture_icon_button(
     ui: &mut egui::Ui,
     p: Palette,
     texture: &egui::TextureHandle,
-    width: f32,
+    size: egui::Vec2,
+    active: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, TOOLBAR_HEIGHT), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = response.hovered();
-    let (top, bottom) = if hovered {
+    let (top, bottom) = if active {
+        (p.accent_gradient_top, p.accent_gradient_bottom)
+    } else if hovered {
         (p.bg_hover, p.elevated_gradient_bottom)
     } else {
         (p.elevated_gradient_top, p.elevated_gradient_bottom)
     };
-    let stroke_color = if hovered {
+    let stroke_color = if active {
+        p.accent
+    } else if hovered {
         p.border_focus
     } else {
         p.border_subtle
@@ -740,12 +797,12 @@ pub fn texture_icon_button(
     );
     paint_top_highlight(ui, rect, p);
 
-    let fg = if hovered {
+    let fg = if active || hovered {
         p.text_primary
     } else {
         p.text_secondary
     };
-    let icon_size = 20.0;
+    let icon_size = (size.x.min(size.y) - 8.0).max(20.0);
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
     ui.painter().image(
         texture.id(),
@@ -753,6 +810,65 @@ pub fn texture_icon_button(
         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         fg,
     );
+
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
+/// Glossy text-only slot button matching [`texture_icon_button`] dimensions and styling.
+pub fn slot_text_button(
+    ui: &mut egui::Ui,
+    p: Palette,
+    label: &str,
+    size: egui::Vec2,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    let (top, bottom) = if active {
+        (p.accent_gradient_top, p.accent_gradient_bottom)
+    } else if hovered {
+        (p.bg_hover, p.elevated_gradient_bottom)
+    } else {
+        (p.elevated_gradient_top, p.elevated_gradient_bottom)
+    };
+    let stroke_color = if active {
+        p.accent
+    } else if hovered {
+        p.border_focus
+    } else {
+        p.border_subtle
+    };
+    paint_rounded_gradient(ui.painter(), rect, top, bottom, CornerRadius::same(5));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    paint_top_highlight(ui, rect, p);
+
+    let fg = if active || hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let max_text_w = (rect.width() - 8.0).max(8.0);
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        label_font(11.5),
+        fg,
+        max_text_w,
+    );
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, fg);
 
     if tooltip.is_empty() {
         response
