@@ -654,6 +654,113 @@ pub fn icon_button(
     }
 }
 
+/// Decode a PNG into a cached texture, optionally converting it to a
+/// white-alpha mask so it can be tinted for any theme.
+fn load_png_texture(
+    ctx: &egui::Context,
+    cache_key: &str,
+    tex_name: &str,
+    bytes: &[u8],
+    mask_to_white: bool,
+) -> Option<egui::TextureHandle> {
+    let id = egui::Id::NULL.with(cache_key);
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return cached;
+    }
+    let handle = eframe::icon_data::from_png_bytes(bytes)
+        .ok()
+        .map(|mut icon| {
+            if mask_to_white {
+                for px in icon.rgba.as_chunks_mut::<4>().0 {
+                    px[0] = 255;
+                    px[1] = 255;
+                    px[2] = 255;
+                }
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR)
+        });
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    handle
+}
+
+/// Load and cache `icons/folder_emphasis.png` for the document load button.
+pub fn folder_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_folder_emphasis_tex",
+        "folder_emphasis",
+        include_bytes!("../../../icons/folder_emphasis.png"),
+        true,
+    )
+}
+
+/// Load and cache the original full-resolution folder artwork for the empty
+/// document panel background.
+pub fn folder_bg_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_folder_bg_tex",
+        "folder_bg",
+        include_bytes!("../../../icons/folder.png"),
+        true,
+    )
+}
+
+/// Full-width (or fixed-width) glossy icon-only button using a raster texture.
+pub fn texture_icon_button(
+    ui: &mut egui::Ui,
+    p: Palette,
+    texture: &egui::TextureHandle,
+    width: f32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, TOOLBAR_HEIGHT), egui::Sense::click());
+    let hovered = response.hovered();
+    let (top, bottom) = if hovered {
+        (p.bg_hover, p.elevated_gradient_bottom)
+    } else {
+        (p.elevated_gradient_top, p.elevated_gradient_bottom)
+    };
+    let stroke_color = if hovered {
+        p.border_focus
+    } else {
+        p.border_subtle
+    };
+    paint_rounded_gradient(ui.painter(), rect, top, bottom, CornerRadius::same(5));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    paint_top_highlight(ui, rect, p);
+
+    let fg = if hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let icon_size = 20.0;
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
+    ui.painter().image(
+        texture.id(),
+        icon_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        fg,
+    );
+
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
 fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     let pt = |x: f32, y: f32| {
