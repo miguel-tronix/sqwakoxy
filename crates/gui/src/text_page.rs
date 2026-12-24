@@ -1,5 +1,5 @@
-use eframe::egui::{self, RichText};
 use crate::theme::{self, Palette};
+use eframe::egui::{self, RichText};
 
 pub(super) const SYSTEM_SANS_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
@@ -452,4 +452,3 @@ pub(super) fn ensure_proportional_hack_fallback(fonts: &mut egui::FontDefinition
         proportional.insert(insert_idx, "Hack".to_string());
     }
 }
-

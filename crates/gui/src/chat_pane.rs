@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use eframe::egui::{self, RichText};
 use serde_json::Value;
 use sqwakvox_acp::{
-    AcpCommand, ConfigOptionKindView, ConfigOptionValue,
-    ContextScope, ElicitationDecision, ElicitationFieldKind,
+    AcpCommand, ConfigOptionKindView, ConfigOptionValue, ContextScope, ElicitationDecision,
+    ElicitationFieldKind,
 };
 
 use crate::theme::{self, TOOLBAR_HEIGHT, ThemeMode};

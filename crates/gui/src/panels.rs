@@ -1,10 +1,7 @@
-
+use super::*;
+use crate::theme::{self, TOOLBAR_HEIGHT};
 use eframe::egui::{self, RichText};
 use sqwakvox_doc::{DocId, next_request_id};
-
-use crate::theme::{self, TOOLBAR_HEIGHT};
-
-use super::*;
 
 impl PresenterApp {
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -656,5 +653,4 @@ impl PresenterApp {
             self.activate_document(&doc_id, true);
         }
     }
-
 }

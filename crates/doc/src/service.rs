@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::{DocId, DocInfo, DocumentEngine, PageFormat, PageRender, PageText, SearchHit, SeekResult};
+use crate::{
+    DocId, DocInfo, DocumentEngine, PageFormat, PageRender, PageText, SearchHit, SeekResult,
+};
 
 /// Commands sent from the GUI thread to the background document worker.
 #[derive(Debug)]

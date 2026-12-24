@@ -24,9 +24,9 @@ use agent_client_protocol::v1::schema::{
     LoadSessionRequest, NewSessionRequest, PlanCapabilities, PromptRequest, ReadTextFileRequest,
     ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigOptionValue, SessionId,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities, TerminalExitStatus,
-    TerminalId, TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
+    SelectedPermissionOutcome, SessionConfigOptionValue, SessionId, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, SubagentCapabilities, TerminalExitStatus, TerminalId,
+    TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
     WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::{

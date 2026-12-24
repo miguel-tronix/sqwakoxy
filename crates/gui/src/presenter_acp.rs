@@ -4,12 +4,10 @@ use eframe::egui::{self};
 use serde_json::Value;
 use sqwakvox_acp::doc as acp_doc;
 use sqwakvox_acp::{
-    AcpCommand, AcpEvent,
-    ContextScope, DocRequest, DocumentContextRef, ElicitationFieldKind,
+    AcpCommand, AcpEvent, ContextScope, DocRequest, DocumentContextRef, ElicitationFieldKind,
     PromptContext, UiUpdate,
 };
 use sqwakvox_doc::{DocEvent, DocId, DocResponse, PageFormat, next_request_id};
-
 
 use super::*;
 
@@ -119,7 +117,10 @@ impl PresenterApp {
     }
 
     /// `_doc/close`: close the document; an unknown id answers `ok: false`.
-    pub(super) fn close_doc_for_agent(&mut self, params: acp_doc::CloseParams) -> Result<Value, String> {
+    pub(super) fn close_doc_for_agent(
+        &mut self,
+        params: acp_doc::CloseParams,
+    ) -> Result<Value, String> {
         let doc_id = DocId::new(params.doc_id.as_str());
         let open = self.doc_by_id(&doc_id).is_some();
         if open {
@@ -129,7 +130,10 @@ impl PresenterApp {
     }
 
     /// `_doc/seek`: jump the canvas (activating the tab first) to the page.
-    pub(super) fn seek_doc_for_agent(&mut self, params: acp_doc::SeekParams) -> Result<Value, String> {
+    pub(super) fn seek_doc_for_agent(
+        &mut self,
+        params: acp_doc::SeekParams,
+    ) -> Result<Value, String> {
         let doc_id = DocId::new(params.doc_id.as_str());
         let Some(doc) = self.doc_by_id(&doc_id) else {
             return Err(format!("unknown docId: {}", params.doc_id));
@@ -975,5 +979,4 @@ impl PresenterApp {
             client.send(AcpCommand::Prompt { text, context });
         }
     }
-
 }

@@ -1,22 +1,22 @@
 //! Main application state and egui layout for the Sqwakvox ACP Presenter.
 
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+
+#[cfg(test)]
+use serde_json::Value;
+use sqwakvox_acp::doc as acp_doc;
+use sqwakvox_acp::{
+    AcpClient, AgentConfig, CommandView, ConfigOptionKindView, ConfigOptionView, ContextScope,
+    ElicitationRequestView, ModesView, PermissionRequestView, PlanEntryView, RectView,
+    SubagentView, ToolCallUpdateView, ToolCallView, UsageView,
+};
+use sqwakvox_doc::{
+    DocEvent, DocId, DocInfo, DocService, PageFormat, PageRender, SearchHit, next_request_id,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-#[cfg(test)]
-use serde_json::Value;
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use sqwakvox_acp::doc as acp_doc;
-use sqwakvox_acp::{
-    AcpClient, AgentConfig, CommandView, ConfigOptionKindView, ConfigOptionView, ContextScope,  ElicitationRequestView, ModesView,
-    PermissionRequestView, PlanEntryView, RectView, SubagentView,
-    ToolCallUpdateView, ToolCallView, UsageView,
-};
-use sqwakvox_doc::{
-    DocEvent, DocId, DocInfo, DocService, PageFormat, PageRender, SearchHit,
-    next_request_id,
-};
 
 use crate::theme::ThemeMode;
 
@@ -896,23 +896,23 @@ impl eframe::App for PresenterApp {
     }
 }
 
-#[path = "presenter_acp.rs"]
-mod presenter_acp;
-#[path = "panels.rs"]
-mod panels;
-#[path = "chat_pane.rs"]
-mod chat_pane;
-#[path = "parsing.rs"]
-mod parsing;
-#[path = "text_page.rs"]
-mod text_page;
 #[path = "chart_text.rs"]
 mod chart_text;
+#[path = "chat_pane.rs"]
+mod chat_pane;
+#[path = "panels.rs"]
+mod panels;
+#[path = "parsing.rs"]
+mod parsing;
+#[path = "presenter_acp.rs"]
+mod presenter_acp;
+#[path = "text_page.rs"]
+mod text_page;
 
 use chart_text::*;
 use parsing::*;
-use text_page::*;
 pub use text_page::configure_fonts;
+use text_page::*;
 
 #[cfg(test)]
 #[path = "tests_doc.rs"]

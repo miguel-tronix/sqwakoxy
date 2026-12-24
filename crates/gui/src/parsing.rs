@@ -4,7 +4,6 @@ use serde_json::Value;
 use sqwakvox_acp::doc as acp_doc;
 use sqwakvox_doc::DocInfo;
 
-
 use super::*;
 
 impl PresenterApp {
@@ -269,7 +268,10 @@ pub(super) fn base64_encode(bytes: &[u8]) -> String {
 ///
 /// PNG/RGBA requests carry the encoded bytes; text pages (EPUB, HTML, Markdown
 /// and plain text) have no raster, so their extracted text travels instead.
-pub(super) fn view_page_reply(render: &PageRender, format: acp_doc::PageFormat) -> Result<Value, String> {
+pub(super) fn view_page_reply(
+    render: &PageRender,
+    format: acp_doc::PageFormat,
+) -> Result<Value, String> {
     let mut result = acp_doc::ViewPageResult {
         page: render.page,
         width: render.width,
@@ -389,4 +391,3 @@ pub(super) fn default_agent_command_from_env(env_val: Option<&str>) -> String {
     }
     "sqwakvox-mock-agent".to_string()
 }
-

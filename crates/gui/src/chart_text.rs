@@ -71,7 +71,6 @@ pub(super) enum BarPolarity {
     Positive,
 }
 
-
 pub(super) fn render_chat_text(ui: &mut egui::Ui, text: &str, small: bool, dark_mode: bool) {
     let default_color = ui.visuals().text_color();
     let prop_font = if small {
@@ -370,7 +369,11 @@ pub(super) fn is_bar_run_char(ch: char, has_primary_filled: bool, promote_hollow
         || (is_hollow_square(ch) && (has_primary_filled || promote_hollow))
 }
 
-pub(super) fn should_promote_hollow_squares(chars: &[char], clean_line: &str, in_code_block: bool) -> bool {
+pub(super) fn should_promote_hollow_squares(
+    chars: &[char],
+    clean_line: &str,
+    in_code_block: bool,
+) -> bool {
     let hollow_count = chars
         .iter()
         .copied()
@@ -525,7 +528,11 @@ pub(super) fn parse_ansi_chars(input: &str, palette: ChartPalette) -> Vec<(char,
     out
 }
 
-pub(super) fn apply_sgr_params(params: &str, active_color: &mut Option<Color32>, palette: ChartPalette) {
+pub(super) fn apply_sgr_params(
+    params: &str,
+    active_color: &mut Option<Color32>,
+    palette: ChartPalette,
+) {
     if params.is_empty() {
         *active_color = None;
         return;
