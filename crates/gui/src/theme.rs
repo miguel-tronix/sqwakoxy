@@ -671,7 +671,7 @@ fn load_png_texture(
         .ok()
         .map(|mut icon| {
             if mask_to_white {
-                for px in icon.rgba.chunks_exact_mut(4) {
+                for px in icon.rgba.as_chunks_mut::<4>().0 {
                     px[0] = 255;
                     px[1] = 255;
                     px[2] = 255;
