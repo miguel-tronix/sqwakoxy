@@ -561,6 +561,7 @@ impl PresenterApp {
                     "Connected: {} {} ({protocol_version})",
                     agent.name, agent.version
                 );
+                self.acp_connected = true;
             }
             AcpEvent::SessionCreated {
                 session_id,
@@ -699,6 +700,7 @@ impl PresenterApp {
                 // forget the ones the GUI will never answer.
                 self.pending_doc_replies.clear();
                 self.acp_status = format!("Disconnected: {reason}");
+                self.acp_connected = false;
             }
         }
     }

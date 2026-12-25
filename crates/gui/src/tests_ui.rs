@@ -746,3 +746,44 @@ fn multiline_prompt_caps_height_so_send_button_never_disappears() {
         metrics.scroll_inner_rect.height(),
     );
 }
+
+/// Control rows are sized from the number of items they actually hold, so
+/// dropping a placeholder cell reflows the row instead of leaving a gap.
+#[test]
+fn control_slots_reflow_to_the_items_actually_present() {
+    use crate::theme;
+
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(250.0, 768.0),
+        )),
+        ..Default::default()
+    };
+    let mut sizes = Vec::new();
+    let mut gap = 0.0;
+    let mut out = ctx.run_ui(input, |ui| {
+        gap = ui.spacing().item_spacing.x;
+        sizes.push(theme::slot_size(ui, 2));
+        sizes.push(theme::slot_size(ui, 4));
+    });
+    out.textures_delta.clear();
+
+    let (two, four) = (sizes[0], sizes[1]);
+    assert!(
+        two.x > four.x,
+        "fewer items should make wider slots ({two:?} vs {four:?})"
+    );
+    assert!(
+        ((two.x * 2.0 + gap) - (four.x * 4.0 + gap * 3.0)).abs() < 1.0,
+        "both rows must span the panel with no trailing blank cell ({two:?} vs {four:?}, gap {gap})"
+    );
+    for size in [two, four] {
+        assert!(
+            (28.0..=32.0).contains(&size.y),
+            "slot height must stay in the 28-32px control band (got {})",
+            size.y
+        );
+    }
+}

@@ -213,6 +213,8 @@ pub struct PresenterApp {
     acp: Option<AcpClient>,
     acp_waker_installed: bool,
     acp_status: String,
+    /// Whether the ACP agent has completed its handshake; drives the status pill.
+    acp_connected: bool,
     session_id: Option<String>,
     modes: Option<ModesView>,
     config_options: Vec<ConfigOptionView>,
@@ -288,6 +290,7 @@ impl PresenterApp {
             acp: None,
             acp_waker_installed: false,
             acp_status: "Disconnected".to_string(),
+            acp_connected: false,
             session_id: None,
             modes: None,
             config_options: Vec::new(),
@@ -524,6 +527,7 @@ impl PresenterApp {
         let config = AgentConfig::new(self.agent_command.clone(), self.workspace_cwd.clone());
         self.acp = Some(AcpClient::spawn(config));
         self.acp_status = "Connecting...".to_string();
+        self.acp_connected = false;
     }
 
     fn open_file_dialog(&mut self) {

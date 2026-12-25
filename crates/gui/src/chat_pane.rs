@@ -87,7 +87,12 @@ impl PresenterApp {
                 )
                 .on_hover_text(&doc_banner);
                 ui.separator();
-                theme::section_label(ui, p, "ACP Controls");
+                ui.horizontal(|ui| {
+                    theme::section_label(ui, p, "ACP Controls");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_pill(ui, p, self.acp_connected, &self.acp_status);
+                    });
+                });
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -136,7 +141,7 @@ impl PresenterApp {
                 let mut select_expert: Option<&'static str> = None;
 
                 ui.horizontal(|ui| {
-                    let slot_size = theme::five_slot_size(ui);
+                    let slot_size = theme::slot_size(ui, 2);
                     let fin_clicked = if let Some(tex) = theme::fin_expert_texture(ui.ctx()) {
                         theme::texture_icon_button(
                             ui,
@@ -172,10 +177,6 @@ impl PresenterApp {
                     if swe_clicked {
                         select_expert = Some("swe");
                     }
-
-                    for _ in 0..3 {
-                        theme::empty_slot(ui, p, slot_size);
-                    }
                 });
 
                 if let Some(keyword) = select_expert {
@@ -207,15 +208,17 @@ impl PresenterApp {
                                 ("Gemini", &["gemini", "google"]),
                                 ("Deepseek", &["deepseek"]),
                             ];
+                            // Breathing room between the expert grid and the
+                            // provider grid so they read as separate groups.
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                let slot_size = theme::five_slot_size(ui);
+                                let slot_size = theme::slot_size(ui, 4);
                                 for (provider_name, keywords) in providers {
                                     let matching: Vec<_> = options
                                         .iter()
                                         .filter(|c| choice_matches_provider(c, keywords))
                                         .collect();
-                                    let is_active =
-                                        matching.iter().any(|c| &c.id == current_value);
+                                    let is_active = matching.iter().any(|c| &c.id == current_value);
                                     let tooltip = matching
                                         .iter()
                                         .find(|c| &c.id == current_value)
@@ -232,11 +235,9 @@ impl PresenterApp {
                                     egui::Popup::menu(&btn).show(|ui| {
                                         if matching.is_empty() {
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "No {provider_name} models"
-                                                ))
-                                                .small()
-                                                .color(p.text_muted),
+                                                RichText::new(format!("No {provider_name} models"))
+                                                    .small()
+                                                    .color(p.text_muted),
                                             );
                                         } else {
                                             for choice in matching {
@@ -262,7 +263,6 @@ impl PresenterApp {
                                         }
                                     });
                                 }
-                                theme::empty_slot(ui, p, slot_size);
                             });
                         }
                         ConfigOptionKindView::Select {
@@ -343,25 +343,42 @@ impl PresenterApp {
                         false,
                         &format!("Theme: {} — click to change", self.theme.label()),
                     );
-                    egui::Popup::menu(&theme_button).show(|ui| {
-                        for mode in ThemeMode::ALL {
-                            if ui
-                                .selectable_label(self.theme == mode, mode.label())
-                                .clicked()
-                            {
-                                self.theme = mode;
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.add_sized(
-                        [80.0, 18.0],
-                        egui::Label::new(
-                            RichText::new(&self.acp_status).small().color(p.text_muted),
+                    // Elevated floating surface: shadow + hairline, comfortable
+                    // hit targets and a checkmark on the active theme. Opens over
+                    // the controls instead of down onto the chat log, flipping
+                    // below only when there is no room above.
+                    egui::Popup::menu(&theme_button)
+                        .width(160.0)
+                        .align(egui::RectAlign::TOP_START)
+                        .align_alternatives(&[egui::RectAlign::BOTTOM_START])
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_elevated)
+                                .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(6, 6))
+                                .shadow(theme::page_shadow(p)),
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.acp_status);
+                        .show(|ui| {
+                            for mode in ThemeMode::ALL {
+                                let selected = self.theme == mode;
+                                let caption = if selected {
+                                    format!("✓  {}", mode.label())
+                                } else {
+                                    format!("    {}", mode.label())
+                                };
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::selectable(selected, caption),
+                                    )
+                                    .clicked()
+                                {
+                                    self.theme = mode;
+                                    ui.close();
+                                }
+                            }
+                        });
                 });
 
                 ui.separator();
@@ -796,9 +813,7 @@ impl PresenterApp {
             match keyword {
                 "fin" => id_l.contains("fin") || name_l.contains("fin"),
                 "swe" => {
-                    id_l.contains("swe")
-                        || name_l.contains("swe")
-                        || name_l.contains("software")
+                    id_l.contains("swe") || name_l.contains("swe") || name_l.contains("software")
                 }
                 _ => id_l.contains(keyword) || name_l.contains(keyword),
             }
