@@ -87,12 +87,15 @@ impl PresenterApp {
                 )
                 .on_hover_text(&doc_banner);
                 ui.separator();
-                ui.horizontal(|ui| {
-                    theme::section_label(ui, p, "ACP Controls");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        theme::section_label(ui, p, "ACP Controls");
+                    },
+                    |ui| {
                         theme::status_pill(ui, p, self.acp_connected, &self.acp_status);
-                    });
-                });
+                    },
+                );
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -755,6 +758,7 @@ impl PresenterApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_width(392.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(
@@ -765,14 +769,40 @@ impl PresenterApp {
                     .color(p.text_muted),
                 );
                 ui.add_space(6.0);
+                let auto_focus = self.focus_url_input;
                 let url_response = ui.add(
                     egui::TextEdit::singleline(&mut self.url_input)
                         .hint_text("https://…")
-                        .desired_width(320.0),
+                        .desired_width(360.0),
                 );
                 if self.focus_url_input {
                     url_response.request_focus();
                     self.focus_url_input = false;
+                }
+                // A long URL focused with its caret at the end scrolls the
+                // `https://` off to the left. Park the caret at the start on
+                // autofocus/paste so the singleline offset resets to 0 and the
+                // whole URL stays in view.
+                let pasted = ui.input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Paste(_)))
+                });
+                if (auto_focus || pasted)
+                    && !self.url_input.is_empty()
+                    && ui.memory(|mem| mem.has_focus(url_response.id))
+                    && let Some(mut state) = egui::widgets::text_edit::TextEditState::load(
+                        ui.ctx(),
+                        url_response.id,
+                    )
+                {
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text_selection::CCursorRange::one(
+                            egui::text::CCursor::new(0),
+                        )));
+                    state.store(ui.ctx(), url_response.id);
                 }
                 ui.add_space(6.0);
                 let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
