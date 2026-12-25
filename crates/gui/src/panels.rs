@@ -140,16 +140,20 @@ impl PresenterApp {
                     if let Some((doc_id, page_count, current_page, dpi, hit_count)) =
                         active_snapshot
                     {
+                        // Page + DPI controls share one compact row so the
+                        // sidebar gives more vertical space to the document list.
                         theme::control_group(ui, p, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().button_padding.x = 3.0;
+
                                 if ui.button("◀").clicked() && current_page > 1 {
                                     self.navigate_to_page(&doc_id, current_page - 1, true);
                                 }
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.page_input)
                                         .frame(egui::Frame::NONE)
-                                        .desired_width(32.0),
+                                        .desired_width(28.0),
                                 );
                                 if resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -166,12 +170,9 @@ impl PresenterApp {
                                 if ui.button("▶").clicked() && current_page < page_count {
                                     self.navigate_to_page(&doc_id, current_page + 1, true);
                                 }
-                            });
-                        });
 
-                        theme::control_group(ui, p, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add_space(2.0);
+
                                 if ui.button("−").clicked() && dpi > 60 {
                                     let new_dpi = (dpi - 20).max(60);
                                     self.default_dpi = new_dpi;
@@ -297,6 +298,25 @@ impl PresenterApp {
                                     )
                                     .inner
                                     .on_hover_text(hover);
+                                if is_active {
+                                    // Crisp selected row: keep the label in primary
+                                    // ink and carry the ember accent as a 3px bar
+                                    // welded to the row's left edge.
+                                    let r = resp.rect;
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_max(
+                                            r.left_top(),
+                                            egui::pos2(r.min.x + 3.0, r.max.y),
+                                        ),
+                                        egui::CornerRadius {
+                                            nw: 5,
+                                            sw: 5,
+                                            ne: 0,
+                                            se: 0,
+                                        },
+                                        p.accent,
+                                    );
+                                }
                                 if resp.clicked() {
                                     switch_to = Some(doc_id.clone());
                                 }
@@ -562,8 +582,15 @@ impl PresenterApp {
                 egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
                     // Gutter around the sheet so the page shadow has room and
                     // the page reads as a floating surface, not the background.
+                    // 24px of horizontal breathing room keeps the sheet clear of
+                    // the sidebars even when both panels are open.
                     egui::Frame::new()
-                        .inner_margin(egui::Margin::same(10))
+                        .inner_margin(egui::Margin {
+                            left: 24,
+                            right: 24,
+                            top: 12,
+                            bottom: 12,
+                        })
                         .show(ui, |ui| {
                             if let Some(doc) = self.active_doc() {
                                 if let Some(texture) = &doc.page_texture {
@@ -572,8 +599,23 @@ impl PresenterApp {
                                         doc.dpi,
                                         self.pixels_per_point,
                                     );
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    // Center the sheet in the pane when it fits;
+                                    // when zoomed wider than the pane it stays
+                                    // left-anchored and the ScrollArea provides
+                                    // the horizontal scroll to reach the rest.
+                                    let avail_w = ui.available_width();
+                                    let cell_w = avail_w.max(size.x);
+                                    let (cell, _) = ui.allocate_exact_size(
+                                        egui::vec2(cell_w, size.y),
+                                        egui::Sense::hover(),
+                                    );
+                                    let rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            cell.min.x + (cell_w - size.x) * 0.5,
+                                            cell.min.y,
+                                        ),
+                                        size,
+                                    );
                                     theme::paint_page_shadow(ui, rect, p);
                                     ui.painter().image(
                                         texture.id(),
@@ -582,7 +624,7 @@ impl PresenterApp {
                                             egui::pos2(0.0, 0.0),
                                             egui::pos2(1.0, 1.0),
                                         ),
-                                        egui::Color32::WHITE,
+                                        p.page_tint,
                                     );
                                     theme::paint_page_border(ui, rect, p);
                                     if let Some(highlight) = &doc.highlight_rect {

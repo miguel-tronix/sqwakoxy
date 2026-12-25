@@ -44,6 +44,15 @@ pub struct Palette {
     pub status_ok: Color32,
     pub top_highlight: Color32,
     pub shadow_color: Color32,
+    /// Floating dialog border (Light: `rgba(0, 0, 0, 0.12)` so modals read
+    /// against the off-white page instead of melting into it).
+    pub window_border: Color32,
+    /// Floating dialog drop shadow (Light: `0 8px 24px rgba(0, 0, 0, 0.16)`).
+    pub window_shadow: Shadow,
+    /// Multiplicative tint for rasterized document pages. Dark dims and warms
+    /// the white sheet to `sepia(0.15) brightness(0.92)` so it sits in the
+    /// charcoal chrome; the other themes leave the sheet untouched.
+    pub page_tint: Color32,
 }
 
 impl ThemeMode {
@@ -88,6 +97,14 @@ impl ThemeMode {
                 status_ok: Color32::from_rgb(62, 198, 224),
                 top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
                 shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 102),
+                window_border: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                window_shadow: Shadow {
+                    offset: [0, 2],
+                    blur: 8,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 102),
+                },
+                page_tint: Color32::from_rgb(235, 234, 231),
             },
             Self::Light => Palette {
                 bg_base: Color32::from_rgb(228, 230, 234),
@@ -113,6 +130,14 @@ impl ThemeMode {
                 status_ok: Color32::from_rgb(14, 143, 168),
                 top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 217),
                 shadow_color: Color32::from_rgba_unmultiplied(20, 24, 32, 28),
+                window_border: Color32::from_rgba_unmultiplied(0, 0, 0, 31),
+                window_shadow: Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 41),
+                },
+                page_tint: Color32::WHITE,
             },
             Self::Paper => Palette {
                 bg_base: Color32::from_rgb(250, 246, 237),
@@ -138,6 +163,14 @@ impl ThemeMode {
                 status_ok: Color32::from_rgb(21, 128, 61),
                 top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 160),
                 shadow_color: Color32::from_rgba_unmultiplied(66, 52, 34, 30),
+                window_border: Color32::from_rgba_unmultiplied(66, 52, 34, 28),
+                window_shadow: Shadow {
+                    offset: [0, 2],
+                    blur: 8,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(66, 52, 34, 30),
+                },
+                page_tint: Color32::WHITE,
             },
             Self::HighContrast => Palette {
                 bg_base: Color32::from_rgb(10, 10, 12),
@@ -163,6 +196,14 @@ impl ThemeMode {
                 status_ok: Color32::from_rgb(74, 222, 128),
                 top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 32),
                 shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                window_border: Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                window_shadow: Shadow {
+                    offset: [0, 2],
+                    blur: 8,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                },
+                page_tint: Color32::WHITE,
             },
         }
     }
@@ -180,14 +221,9 @@ impl ThemeMode {
         v.extreme_bg_color = p.bg_base;
         v.faint_bg_color = p.bg_recessed;
         v.override_text_color = Some(p.text_primary);
-        v.window_stroke = Stroke::new(1.0, p.border_subtle);
+        v.window_stroke = Stroke::new(1.0, p.window_border);
         v.window_corner_radius = CornerRadius::same(6);
-        v.window_shadow = Shadow {
-            offset: [0, 2],
-            blur: 8,
-            spread: 0,
-            color: p.shadow_color,
-        };
+        v.window_shadow = p.window_shadow;
 
         v.selection.bg_fill = p.accent_tint;
         // egui outlines focused text fields with `selection.stroke`, and
@@ -603,6 +639,9 @@ pub fn status_pill(ui: &mut egui::Ui, p: Palette, connected: bool, detail: &str)
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
+            // Keep the pill compact so it centers cleanly beside a section
+            // label in the 24px header row instead of overhanging it.
+            ui.spacing_mut().interact_size.y = 14.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new(dot).size(9.0).color(dot_color));
