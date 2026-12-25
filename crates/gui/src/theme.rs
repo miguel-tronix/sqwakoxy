@@ -21,6 +21,8 @@ pub struct Palette {
     pub bg_elevated: Color32,
     pub bg_recessed: Color32,
     pub bg_hover: Color32,
+    /// The sheet a rendered document sits on: text-page fill and active tab.
+    pub bg_page: Color32,
     pub elevated_gradient_top: Color32,
     pub elevated_gradient_bottom: Color32,
     pub accent_gradient_top: Color32,
@@ -29,10 +31,17 @@ pub struct Palette {
     pub border_focus: Color32,
     pub accent: Color32,
     pub accent_tint: Color32,
+    /// Accent at ~55% alpha (HC: solid): the ember ring around *selected*
+    /// controls, so only CTAs get the full-strength accent.
+    pub accent_border: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
+    /// Empty-state watermark illustration tint (RGB plus the plan's low alpha).
+    pub watermark: Color32,
     pub highlight: Color32,
+    /// Connected/healthy status dot in the ACP controls header.
+    pub status_ok: Color32,
     pub top_highlight: Color32,
     pub shadow_color: Color32,
 }
@@ -56,46 +65,54 @@ impl ThemeMode {
     pub fn palette(self) -> Palette {
         match self {
             Self::Dark => Palette {
-                bg_base: Color32::from_rgb(22, 22, 26),
-                bg_sidebar: Color32::from_rgb(28, 28, 33),
-                bg_elevated: Color32::from_rgb(34, 34, 40),
-                bg_recessed: Color32::from_rgb(24, 24, 27),
-                bg_hover: Color32::from_rgb(42, 42, 50),
-                elevated_gradient_top: Color32::from_rgb(40, 40, 48),
-                elevated_gradient_bottom: Color32::from_rgb(30, 30, 36),
-                accent_gradient_top: Color32::from_rgba_unmultiplied(56, 189, 248, 52),
-                accent_gradient_bottom: Color32::from_rgba_unmultiplied(56, 189, 248, 24),
+                bg_base: Color32::from_rgb(19, 21, 25),
+                bg_sidebar: Color32::from_rgb(27, 30, 36),
+                bg_elevated: Color32::from_rgb(35, 39, 48),
+                bg_recessed: Color32::from_rgb(19, 21, 25),
+                bg_hover: Color32::from_rgb(44, 49, 61),
+                bg_page: Color32::from_rgb(30, 34, 42),
+                elevated_gradient_top: Color32::from_rgb(42, 46, 56),
+                elevated_gradient_bottom: Color32::from_rgb(29, 33, 41),
+                accent_gradient_top: Color32::from_rgba_unmultiplied(242, 109, 33, 52),
+                accent_gradient_bottom: Color32::from_rgba_unmultiplied(242, 109, 33, 24),
                 border_subtle: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                border_focus: Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                accent: Color32::from_rgb(56, 189, 248),
-                accent_tint: Color32::from_rgba_unmultiplied(56, 189, 248, 38),
-                text_primary: Color32::from_rgb(228, 228, 231),
-                text_secondary: Color32::from_rgb(196, 196, 204),
-                text_muted: Color32::from_rgb(161, 161, 170),
+                border_focus: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                accent: Color32::from_rgb(242, 109, 33),
+                accent_tint: Color32::from_rgba_unmultiplied(242, 109, 33, 38),
+                accent_border: Color32::from_rgba_unmultiplied(242, 109, 33, 140),
+                text_primary: Color32::from_rgb(232, 234, 237),
+                text_secondary: Color32::from_rgb(195, 200, 209),
+                text_muted: Color32::from_rgb(154, 161, 174),
+                watermark: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
                 highlight: Color32::from_rgb(255, 180, 0),
-                top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                status_ok: Color32::from_rgb(62, 198, 224),
+                top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+                shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 102),
             },
             Self::Light => Palette {
-                bg_base: Color32::from_rgb(250, 250, 252),
-                bg_sidebar: Color32::from_rgb(242, 243, 247),
-                bg_elevated: Color32::from_rgb(255, 255, 255),
-                bg_recessed: Color32::from_rgb(235, 237, 242),
-                bg_hover: Color32::from_rgb(228, 231, 238),
-                elevated_gradient_top: Color32::from_rgb(255, 255, 255),
-                elevated_gradient_bottom: Color32::from_rgb(238, 240, 246),
-                accent_gradient_top: Color32::from_rgba_unmultiplied(37, 99, 235, 42),
-                accent_gradient_bottom: Color32::from_rgba_unmultiplied(37, 99, 235, 18),
-                border_subtle: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
-                border_focus: Color32::from_rgba_unmultiplied(15, 23, 42, 48),
-                accent: Color32::from_rgb(37, 99, 235),
-                accent_tint: Color32::from_rgba_unmultiplied(37, 99, 235, 28),
-                text_primary: Color32::from_rgb(24, 24, 27),
-                text_secondary: Color32::from_rgb(51, 65, 85),
-                text_muted: Color32::from_rgb(100, 116, 139),
+                bg_base: Color32::from_rgb(228, 230, 234),
+                bg_sidebar: Color32::from_rgb(236, 238, 242),
+                bg_elevated: Color32::from_rgb(245, 246, 248),
+                bg_recessed: Color32::from_rgb(250, 251, 253),
+                bg_hover: Color32::from_rgb(223, 226, 232),
+                bg_page: Color32::from_rgb(250, 251, 253),
+                elevated_gradient_top: Color32::from_rgb(250, 251, 252),
+                elevated_gradient_bottom: Color32::from_rgb(236, 239, 244),
+                accent_gradient_top: Color32::from_rgba_unmultiplied(242, 109, 33, 42),
+                accent_gradient_bottom: Color32::from_rgba_unmultiplied(242, 109, 33, 18),
+                border_subtle: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
+                border_focus: Color32::from_rgba_unmultiplied(0, 0, 0, 36),
+                accent: Color32::from_rgb(217, 90, 18),
+                accent_tint: Color32::from_rgba_unmultiplied(242, 109, 33, 31),
+                accent_border: Color32::from_rgba_unmultiplied(217, 90, 18, 140),
+                text_primary: Color32::from_rgb(30, 34, 42),
+                text_secondary: Color32::from_rgb(69, 76, 90),
+                text_muted: Color32::from_rgb(90, 98, 112),
+                watermark: Color32::from_rgba_unmultiplied(30, 34, 42, 15),
                 highlight: Color32::from_rgb(217, 119, 6),
-                top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 180),
-                shadow_color: Color32::from_rgba_unmultiplied(15, 23, 42, 28),
+                status_ok: Color32::from_rgb(14, 143, 168),
+                top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 217),
+                shadow_color: Color32::from_rgba_unmultiplied(20, 24, 32, 28),
             },
             Self::Paper => Palette {
                 bg_base: Color32::from_rgb(250, 246, 237),
@@ -103,6 +120,7 @@ impl ThemeMode {
                 bg_elevated: Color32::from_rgb(255, 252, 245),
                 bg_recessed: Color32::from_rgb(237, 230, 214),
                 bg_hover: Color32::from_rgb(230, 221, 202),
+                bg_page: Color32::from_rgb(255, 252, 245),
                 elevated_gradient_top: Color32::from_rgb(255, 253, 248),
                 elevated_gradient_bottom: Color32::from_rgb(243, 236, 223),
                 accent_gradient_top: Color32::from_rgba_unmultiplied(30, 102, 168, 42),
@@ -111,10 +129,13 @@ impl ThemeMode {
                 border_focus: Color32::from_rgba_unmultiplied(66, 52, 34, 56),
                 accent: Color32::from_rgb(30, 102, 168),
                 accent_tint: Color32::from_rgba_unmultiplied(30, 102, 168, 28),
+                accent_border: Color32::from_rgba_unmultiplied(30, 102, 168, 102),
                 text_primary: Color32::from_rgb(42, 37, 30),
                 text_secondary: Color32::from_rgb(82, 72, 58),
                 text_muted: Color32::from_rgb(112, 99, 82),
+                watermark: Color32::from_rgba_unmultiplied(112, 99, 82, 44),
                 highlight: Color32::from_rgb(194, 101, 12),
+                status_ok: Color32::from_rgb(21, 128, 61),
                 top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 160),
                 shadow_color: Color32::from_rgba_unmultiplied(66, 52, 34, 30),
             },
@@ -124,6 +145,7 @@ impl ThemeMode {
                 bg_elevated: Color32::from_rgb(24, 24, 30),
                 bg_recessed: Color32::from_rgb(12, 12, 16),
                 bg_hover: Color32::from_rgb(38, 38, 48),
+                bg_page: Color32::from_rgb(24, 24, 30),
                 elevated_gradient_top: Color32::from_rgb(38, 38, 48),
                 elevated_gradient_bottom: Color32::from_rgb(22, 22, 28),
                 accent_gradient_top: Color32::from_rgba_unmultiplied(56, 189, 248, 72),
@@ -132,10 +154,13 @@ impl ThemeMode {
                 border_focus: Color32::from_rgba_unmultiplied(255, 255, 255, 90),
                 accent: Color32::from_rgb(56, 189, 248),
                 accent_tint: Color32::from_rgba_unmultiplied(56, 189, 248, 56),
+                accent_border: Color32::from_rgba_unmultiplied(56, 189, 248, 153),
                 text_primary: Color32::from_rgb(248, 250, 252),
                 text_secondary: Color32::from_rgb(226, 232, 240),
                 text_muted: Color32::from_rgb(203, 213, 225),
+                watermark: Color32::from_rgba_unmultiplied(203, 213, 225, 44),
                 highlight: Color32::from_rgb(255, 196, 0),
+                status_ok: Color32::from_rgb(74, 222, 128),
                 top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 32),
                 shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
             },
@@ -165,7 +190,10 @@ impl ThemeMode {
         };
 
         v.selection.bg_fill = p.accent_tint;
-        v.selection.stroke = Stroke::new(1.0, p.accent);
+        // egui outlines focused text fields with `selection.stroke`, and
+        // selected buttons take it as their text color. The Bullhorn spec
+        // gives focus to cyan ("status, focus"), so it lands here at 2px.
+        v.selection.stroke = Stroke::new(2.0, p.status_ok);
 
         v.widgets.noninteractive.bg_fill = p.bg_sidebar;
         v.widgets.noninteractive.weak_bg_fill = p.bg_recessed;
@@ -187,7 +215,7 @@ impl ThemeMode {
 
         v.widgets.active.bg_fill = p.accent_tint;
         v.widgets.active.weak_bg_fill = p.accent_tint;
-        v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent_border);
         v.widgets.active.fg_stroke = Stroke::new(1.0, p.text_primary);
         v.widgets.active.corner_radius = CornerRadius::same(5);
 
@@ -330,11 +358,6 @@ impl GradientSurface {
         }
     }
 
-    pub fn with_shadow(mut self, shadow: Shadow) -> Self {
-        self.shadow = Some(shadow);
-        self
-    }
-
     pub fn show<R>(
         self,
         ui: &mut egui::Ui,
@@ -391,7 +414,9 @@ pub fn control_group<R>(
     GradientSurface::elevated(p, 6, Margin::symmetric(6, 2)).show(ui, add_contents)
 }
 
-/// Document tab surface: accent-tinted gradient with a soft shadow when active.
+/// Document tab surface. The active tab reads as the document's own sheet:
+/// `bg_page` fill, soft shadow, and a 2px accent bar welded to the bottom
+/// edge (`inset 0 -2px 0 accent`). Inactive tabs sit flat and transparent.
 pub fn tab<R>(
     ui: &mut egui::Ui,
     p: Palette,
@@ -399,16 +424,35 @@ pub fn tab<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     if active {
-        GradientSurface::accent(p, 6, Margin::symmetric(8, 4))
-            .with_shadow(Shadow {
+        let inner = GradientSurface {
+            top: p.bg_page,
+            bottom: p.bg_page,
+            corner_radius: CornerRadius::same(6),
+            inner_margin: Margin::symmetric(8, 4),
+            stroke: Stroke::new(1.0, p.border_subtle),
+            shadow: Some(Shadow {
                 offset: [0, 2],
                 blur: 8,
                 spread: 0,
                 color: p.shadow_color,
-            })
-            .show(ui, add_contents)
+            }),
+            highlight: Some(p.top_highlight),
+        }
+        .show(ui, add_contents);
+        let rect = inner.response.rect;
+        if ui.is_rect_visible(rect) {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x + 6.0, rect.max.y - 2.0),
+                    egui::pos2(rect.max.x - 6.0, rect.max.y),
+                ),
+                CornerRadius::ZERO,
+                p.accent,
+            );
+        }
+        inner
     } else {
-        GradientSurface::elevated(p, 6, Margin::symmetric(8, 4)).show(ui, add_contents)
+        GradientSurface::transparent(6, Margin::symmetric(8, 4)).show(ui, add_contents)
     }
 }
 
@@ -545,6 +589,30 @@ pub fn render_badge(ui: &mut egui::Ui, p: Palette, text: &str) {
         });
 }
 
+/// Compact connection pill for a section header: `● Connected` in green or
+/// `○ Disconnected` muted, with the full status string on hover.
+pub fn status_pill(ui: &mut egui::Ui, p: Palette, connected: bool, detail: &str) -> egui::Response {
+    let (dot, label, dot_color) = if connected {
+        ("●", "Connected", p.status_ok)
+    } else {
+        ("○", "Disconnected", p.text_muted)
+    };
+    egui::Frame::new()
+        .fill(p.bg_recessed)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new(dot).size(9.0).color(dot_color));
+                ui.label(RichText::new(label).size(10.5).color(p.text_secondary));
+            });
+        })
+        .response
+        .on_hover_text(detail)
+}
+
 /// Render a truncated monospace pill for file paths, showing full text on hover.
 pub fn render_path_pill(ui: &mut egui::Ui, p: Palette, full_path: &str) {
     let max_w = (ui.available_width() - 24.0).max(40.0);
@@ -582,6 +650,8 @@ pub enum Icon {
 }
 
 /// Compact toolbar button with a crisp 14px vector icon and short label.
+/// Inactive labels are secondary-colored; active ones take `active_fg`
+/// (the plain toolbar default - see [`top_pill`] for the top-bar variant).
 pub fn icon_button(
     ui: &mut egui::Ui,
     p: Palette,
@@ -590,20 +660,47 @@ pub fn icon_button(
     active: bool,
     tooltip: &str,
 ) -> egui::Response {
+    icon_button_impl(ui, p, icon, label, active, tooltip, p.text_primary)
+}
+
+/// Top-bar toggle pill (`Docs`, `ACP Chat`): inactive sits on `bg_elevated`
+/// behind a strong border; active lights up with ember accent text on the
+/// active tint plus the ember border (Bullhorn spec).
+pub fn top_pill(
+    ui: &mut egui::Ui,
+    p: Palette,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    icon_button_impl(ui, p, icon, label, active, tooltip, p.accent)
+}
+
+fn icon_button_impl(
+    ui: &mut egui::Ui,
+    p: Palette,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+    active_fg: Color32,
+) -> egui::Response {
     let font_id = label_font(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_id, p.text_primary);
+    // Measure the label first: the painted color depends on hover/active
+    // state, which is only known after the button allocates its rect.
+    let label_w = if label.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
     let icon_size = 14.0;
     let pad_x = 9.0;
     let gap = 5.0;
-    let width = pad_x * 2.0
-        + icon_size
-        + if label.is_empty() {
-            0.0
-        } else {
-            gap + galley.size().x
-        };
+    let width = pad_x * 2.0 + icon_size + if label.is_empty() { 0.0 } else { gap + label_w };
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, TOOLBAR_HEIGHT), egui::Sense::click());
     let hovered = response.hovered();
@@ -615,7 +712,7 @@ pub fn icon_button(
         (p.elevated_gradient_top, p.elevated_gradient_bottom)
     };
     let stroke_color = if active {
-        p.accent
+        p.accent_border
     } else if hovered {
         p.border_focus
     } else {
@@ -630,7 +727,9 @@ pub fn icon_button(
     );
     paint_top_highlight(ui, rect, p);
 
-    let fg = if active || hovered {
+    let fg = if active {
+        active_fg
+    } else if hovered {
         p.text_primary
     } else {
         p.text_secondary
@@ -641,6 +740,7 @@ pub fn icon_button(
     );
     paint_icon(ui.painter(), icon_rect, icon, fg);
     if !label.is_empty() {
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font_id, fg);
         let text_pos = egui::pos2(
             icon_rect.max.x + gap,
             rect.center().y - galley.size().y * 0.5,
@@ -698,6 +798,83 @@ pub fn folder_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     )
 }
 
+/// Load and cache `icons/web_emphasis.png` for the web URL modal button.
+pub fn web_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_web_emphasis_tex",
+        "web_emphasis",
+        include_bytes!("../../../icons/web_emphasis.png"),
+        true,
+    )
+}
+
+/// Load and cache `icons/fin_expert.png` for the financial expert slot.
+pub fn fin_expert_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_fin_expert_tex",
+        "fin_expert",
+        include_bytes!("../../../icons/fin_expert.png"),
+        true,
+    )
+}
+
+/// Load and cache `crates/gui/assets/swe_expert.png` for the SWE expert slot.
+pub fn swe_expert_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    load_png_texture(
+        ctx,
+        "sqwakoxy_swe_expert_tex",
+        "swe_expert",
+        include_bytes!("../assets/swe_expert.png"),
+        true,
+    )
+}
+
+/// Compute the uniform slot size for a row of `slots` buttons spanning the
+/// current panel width. The row fills evenly, so layouts reflow to whatever
+/// items are actually present instead of leaving blank placeholder cells.
+pub fn slot_size(ui: &egui::Ui, slots: usize) -> egui::Vec2 {
+    let gap = ui.spacing().item_spacing.x;
+    let columns = slots.max(1) as f32;
+    let slot_w = ((ui.available_width() - gap * (columns - 1.0)) / columns).max(28.0);
+    let slot_h = slot_w.clamp(28.0, 32.0);
+    egui::vec2(slot_w, slot_h)
+}
+
+/// The shared "sheet on desk" shadow that lifts a rendered page off the
+/// workspace gutter. Same offset/blur in every theme; only the color changes.
+pub fn page_shadow(p: Palette) -> Shadow {
+    Shadow {
+        offset: [0, 2],
+        blur: 12,
+        spread: 0,
+        color: p.shadow_color,
+    }
+}
+
+/// Hairline outline drawn around a rendered page (see [`page_shadow`]).
+pub fn page_border(p: Palette) -> Stroke {
+    Stroke::new(1.0, p.border_subtle)
+}
+
+/// Paint the page shadow behind an already-allocated page rect. Call before
+/// drawing the page itself so the blur never washes over the sheet.
+pub fn paint_page_shadow(ui: &egui::Ui, rect: egui::Rect, p: Palette) {
+    ui.painter()
+        .add(page_shadow(p).as_shape(rect, CornerRadius::same(2)));
+}
+
+/// Paint the page hairline on top of an already-drawn page rect.
+pub fn paint_page_border(ui: &egui::Ui, rect: egui::Rect, p: Palette) {
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        page_border(p),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// Load and cache the original full-resolution folder artwork for the empty
 /// document panel background.
 pub fn folder_bg_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -710,23 +887,27 @@ pub fn folder_bg_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     )
 }
 
-/// Full-width (or fixed-width) glossy icon-only button using a raster texture.
+/// Glossy icon-only button using a raster texture at the given size.
 pub fn texture_icon_button(
     ui: &mut egui::Ui,
     p: Palette,
     texture: &egui::TextureHandle,
-    width: f32,
+    size: egui::Vec2,
+    active: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, TOOLBAR_HEIGHT), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = response.hovered();
-    let (top, bottom) = if hovered {
+    let (top, bottom) = if active {
+        (p.accent_gradient_top, p.accent_gradient_bottom)
+    } else if hovered {
         (p.bg_hover, p.elevated_gradient_bottom)
     } else {
         (p.elevated_gradient_top, p.elevated_gradient_bottom)
     };
-    let stroke_color = if hovered {
+    let stroke_color = if active {
+        p.accent_border
+    } else if hovered {
         p.border_focus
     } else {
         p.border_subtle
@@ -740,12 +921,12 @@ pub fn texture_icon_button(
     );
     paint_top_highlight(ui, rect, p);
 
-    let fg = if hovered {
+    let fg = if active || hovered {
         p.text_primary
     } else {
         p.text_secondary
     };
-    let icon_size = 20.0;
+    let icon_size = (size.x.min(size.y) - 8.0).max(20.0);
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
     ui.painter().image(
         texture.id(),
@@ -753,6 +934,62 @@ pub fn texture_icon_button(
         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         fg,
     );
+
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
+/// Glossy text-only slot button matching [`texture_icon_button`] dimensions and styling.
+pub fn slot_text_button(
+    ui: &mut egui::Ui,
+    p: Palette,
+    label: &str,
+    size: egui::Vec2,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    let (top, bottom) = if active {
+        (p.accent_gradient_top, p.accent_gradient_bottom)
+    } else if hovered {
+        (p.bg_hover, p.elevated_gradient_bottom)
+    } else {
+        (p.elevated_gradient_top, p.elevated_gradient_bottom)
+    };
+    let stroke_color = if active {
+        p.accent_border
+    } else if hovered {
+        p.border_focus
+    } else {
+        p.border_subtle
+    };
+    paint_rounded_gradient(ui.painter(), rect, top, bottom, CornerRadius::same(5));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    paint_top_highlight(ui, rect, p);
+
+    let fg = if active || hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let max_text_w = (rect.width() - 8.0).max(8.0);
+    let galley = ui
+        .painter()
+        .layout(label.to_owned(), label_font(11.5), fg, max_text_w);
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, fg);
 
     if tooltip.is_empty() {
         response

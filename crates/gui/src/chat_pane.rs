@@ -87,7 +87,12 @@ impl PresenterApp {
                 )
                 .on_hover_text(&doc_banner);
                 ui.separator();
-                theme::section_label(ui, p, "ACP Controls");
+                ui.horizontal(|ui| {
+                    theme::section_label(ui, p, "ACP Controls");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_pill(ui, p, self.acp_connected, &self.acp_status);
+                    });
+                });
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -127,8 +132,139 @@ impl PresenterApp {
                     }
                 });
 
+                let active_expert = self
+                    .current_expert_area()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let is_fin = active_expert.contains("fin");
+                let is_swe = active_expert.contains("swe") || active_expert.contains("software");
+                let mut select_expert: Option<&'static str> = None;
+
+                ui.horizontal(|ui| {
+                    let slot_size = theme::slot_size(ui, 2);
+                    let fin_clicked = if let Some(tex) = theme::fin_expert_texture(ui.ctx()) {
+                        theme::texture_icon_button(
+                            ui,
+                            p,
+                            &tex,
+                            slot_size,
+                            is_fin,
+                            "Financial expert",
+                        )
+                        .clicked()
+                    } else {
+                        ui.add_sized(slot_size, egui::Button::selectable(is_fin, "Fin"))
+                            .clicked()
+                    };
+                    if fin_clicked {
+                        select_expert = Some("fin");
+                    }
+
+                    let swe_clicked = if let Some(tex) = theme::swe_expert_texture(ui.ctx()) {
+                        theme::texture_icon_button(
+                            ui,
+                            p,
+                            &tex,
+                            slot_size,
+                            is_swe,
+                            "Software Engineering expert",
+                        )
+                        .clicked()
+                    } else {
+                        ui.add_sized(slot_size, egui::Button::selectable(is_swe, "SWE"))
+                            .clicked()
+                    };
+                    if swe_clicked {
+                        select_expert = Some("swe");
+                    }
+                });
+
+                if let Some(keyword) = select_expert {
+                    self.select_expert_domain(keyword);
+                }
+
                 for option in &self.config_options {
+                    let is_expert = option.category.as_deref() == Some("mode")
+                        || matches!(
+                            option.id.to_ascii_lowercase().as_str(),
+                            "domain" | "expert" | "mode"
+                        )
+                        || option.name.to_ascii_lowercase().contains("domain")
+                        || option.name.to_ascii_lowercase().contains("expert");
+                    if is_expert && matches!(option.kind, ConfigOptionKindView::Select { .. }) {
+                        continue;
+                    }
+                    let is_model = option.category.as_deref() == Some("model")
+                        || option.id.eq_ignore_ascii_case("model")
+                        || option.name.to_ascii_lowercase().contains("model");
                     match &option.kind {
+                        ConfigOptionKindView::Select {
+                            current_value,
+                            options,
+                        } if is_model => {
+                            let providers: [(&str, &[&str]); 4] = [
+                                ("OpenAI", &["openai", "gpt", "o1", "o3", "o4", "codex"]),
+                                ("Anthropic", &["anthropic", "claude"]),
+                                ("Gemini", &["gemini", "google"]),
+                                ("Deepseek", &["deepseek"]),
+                            ];
+                            // Breathing room between the expert grid and the
+                            // provider grid so they read as separate groups.
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let slot_size = theme::slot_size(ui, 4);
+                                for (provider_name, keywords) in providers {
+                                    let matching: Vec<_> = options
+                                        .iter()
+                                        .filter(|c| choice_matches_provider(c, keywords))
+                                        .collect();
+                                    let is_active = matching.iter().any(|c| &c.id == current_value);
+                                    let tooltip = matching
+                                        .iter()
+                                        .find(|c| &c.id == current_value)
+                                        .map(|c| format!("{provider_name}: {}", c.name))
+                                        .unwrap_or_else(|| format!("{provider_name} models"));
+                                    let btn = theme::slot_text_button(
+                                        ui,
+                                        p,
+                                        provider_name,
+                                        slot_size,
+                                        is_active,
+                                        &tooltip,
+                                    );
+                                    egui::Popup::menu(&btn).show(|ui| {
+                                        if matching.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("No {provider_name} models"))
+                                                    .small()
+                                                    .color(p.text_muted),
+                                            );
+                                        } else {
+                                            for choice in matching {
+                                                let mut resp = ui.selectable_label(
+                                                    &choice.id == current_value,
+                                                    &choice.name,
+                                                );
+                                                if let Some(desc) = &choice.description {
+                                                    resp = resp.on_hover_text(desc);
+                                                }
+                                                if resp.clicked()
+                                                    && let Some(client) = &self.acp
+                                                {
+                                                    client.send(AcpCommand::SetConfigOption {
+                                                        config_id: option.id.clone(),
+                                                        value: ConfigOptionValue::Select(
+                                                            choice.id.clone(),
+                                                        ),
+                                                    });
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        }
                         ConfigOptionKindView::Select {
                             current_value,
                             options,
@@ -189,27 +325,6 @@ impl PresenterApp {
                     }
                 }
 
-                if let Some(modes) = self.modes.clone() {
-                    let btn = ui.add_sized(
-                        [ui.available_width().max(80.0), TOOLBAR_HEIGHT],
-                        egui::Button::new(&modes.current_mode_id).truncate(),
-                    );
-                    egui::Popup::menu(&btn).show(|ui| {
-                        for mode in &modes.available {
-                            if ui
-                                .selectable_label(mode.id == modes.current_mode_id, &mode.name)
-                                .clicked()
-                                && let Some(client) = &self.acp
-                            {
-                                client.send(AcpCommand::SetMode {
-                                    mode_id: mode.id.clone(),
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if let Some(usage) = &self.usage {
@@ -228,25 +343,42 @@ impl PresenterApp {
                         false,
                         &format!("Theme: {} — click to change", self.theme.label()),
                     );
-                    egui::Popup::menu(&theme_button).show(|ui| {
-                        for mode in ThemeMode::ALL {
-                            if ui
-                                .selectable_label(self.theme == mode, mode.label())
-                                .clicked()
-                            {
-                                self.theme = mode;
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.add_sized(
-                        [80.0, 18.0],
-                        egui::Label::new(
-                            RichText::new(&self.acp_status).small().color(p.text_muted),
+                    // Elevated floating surface: shadow + hairline, comfortable
+                    // hit targets and a checkmark on the active theme. Opens over
+                    // the controls instead of down onto the chat log, flipping
+                    // below only when there is no room above.
+                    egui::Popup::menu(&theme_button)
+                        .width(160.0)
+                        .align(egui::RectAlign::TOP_START)
+                        .align_alternatives(&[egui::RectAlign::BOTTOM_START])
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_elevated)
+                                .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(6, 6))
+                                .shadow(theme::page_shadow(p)),
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.acp_status);
+                        .show(|ui| {
+                            for mode in ThemeMode::ALL {
+                                let selected = self.theme == mode;
+                                let caption = if selected {
+                                    format!("✓  {}", mode.label())
+                                } else {
+                                    format!("    {}", mode.label())
+                                };
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::selectable(selected, caption),
+                                    )
+                                    .clicked()
+                                {
+                                    self.theme = mode;
+                                    ui.close();
+                                }
+                            }
+                        });
                 });
 
                 ui.separator();
@@ -612,6 +744,110 @@ impl PresenterApp {
         self.show_key_modal = open;
     }
 
+    pub(super) fn render_url_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_url_modal {
+            return;
+        }
+        let p = self.theme.palette();
+        let mut open = self.show_url_modal;
+        let mut close_modal = false;
+        egui::Window::new("Open Web Page")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Load a web page into the document canvas and share its URL with the ACP agent.",
+                    )
+                    .small()
+                    .color(p.text_muted),
+                );
+                ui.add_space(6.0);
+                let url_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.url_input)
+                        .hint_text("https://…")
+                        .desired_width(320.0),
+                );
+                if self.focus_url_input {
+                    url_response.request_focus();
+                    self.focus_url_input = false;
+                }
+                ui.add_space(6.0);
+                let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    let submit_url = theme::icon_button(
+                        ui,
+                        p,
+                        theme::Icon::Load,
+                        "Load",
+                        false,
+                        "Load the URL in the document viewer",
+                    )
+                    .clicked()
+                        || (enter_pressed
+                            && (url_response.has_focus() || url_response.lost_focus()));
+                    if submit_url {
+                        let raw = self.url_input.trim().to_string();
+                        if !raw.is_empty() {
+                            self.load_url(&raw);
+                            close_modal = true;
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+        self.show_url_modal = open && !close_modal;
+    }
+
+    fn select_expert_domain(&self, keyword: &str) {
+        let Some(client) = &self.acp else {
+            return;
+        };
+        let matches = |id: &str, name: &str| {
+            let id_l = id.to_ascii_lowercase();
+            let name_l = name.to_ascii_lowercase();
+            match keyword {
+                "fin" => id_l.contains("fin") || name_l.contains("fin"),
+                "swe" => {
+                    id_l.contains("swe") || name_l.contains("swe") || name_l.contains("software")
+                }
+                _ => id_l.contains(keyword) || name_l.contains(keyword),
+            }
+        };
+
+        for option in &self.config_options {
+            let is_expert = option.category.as_deref() == Some("mode")
+                || matches!(
+                    option.id.to_ascii_lowercase().as_str(),
+                    "domain" | "expert" | "mode"
+                )
+                || option.name.to_ascii_lowercase().contains("domain")
+                || option.name.to_ascii_lowercase().contains("expert");
+            if is_expert
+                && let ConfigOptionKindView::Select { options, .. } = &option.kind
+                && let Some(choice) = options.iter().find(|c| matches(&c.id, &c.name))
+            {
+                client.send(AcpCommand::SetConfigOption {
+                    config_id: option.id.clone(),
+                    value: ConfigOptionValue::Select(choice.id.clone()),
+                });
+                return;
+            }
+        }
+
+        if let Some(modes) = &self.modes
+            && let Some(mode) = modes.available.iter().find(|m| matches(&m.id, &m.name))
+        {
+            client.send(AcpCommand::SetMode {
+                mode_id: mode.id.clone(),
+            });
+        }
+    }
+
     pub(super) fn render_permission_modal(&mut self, ctx: &egui::Context) {
         let Some(req) = self.pending_permissions.first().cloned() else {
             return;
@@ -769,4 +1005,20 @@ impl PresenterApp {
                 });
             });
     }
+}
+
+fn choice_matches_provider(
+    choice: &sqwakvox_acp::ConfigOptionChoiceView,
+    keywords: &[&str],
+) -> bool {
+    let id_l = choice.id.to_ascii_lowercase();
+    let name_l = choice.name.to_ascii_lowercase();
+    let group_l = choice
+        .group
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    keywords
+        .iter()
+        .any(|kw| id_l.contains(kw) || name_l.contains(kw) || group_l.contains(kw))
 }

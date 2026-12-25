@@ -213,6 +213,8 @@ pub struct PresenterApp {
     acp: Option<AcpClient>,
     acp_waker_installed: bool,
     acp_status: String,
+    /// Whether the ACP agent has completed its handshake; drives the status pill.
+    acp_connected: bool,
     session_id: Option<String>,
     modes: Option<ModesView>,
     config_options: Vec<ConfigOptionView>,
@@ -246,6 +248,8 @@ pub struct PresenterApp {
     elicitation_values: BTreeMap<String, String>,
     elicitation_bools: BTreeMap<String, bool>,
     show_key_modal: bool,
+    show_url_modal: bool,
+    focus_url_input: bool,
     api_key_provider: String,
     api_key_input: String,
     #[cfg(test)]
@@ -286,6 +290,7 @@ impl PresenterApp {
             acp: None,
             acp_waker_installed: false,
             acp_status: "Disconnected".to_string(),
+            acp_connected: false,
             session_id: None,
             modes: None,
             config_options: Vec::new(),
@@ -317,6 +322,8 @@ impl PresenterApp {
             elicitation_values: BTreeMap::new(),
             elicitation_bools: BTreeMap::new(),
             show_key_modal: false,
+            show_url_modal: false,
+            focus_url_input: false,
             api_key_provider: String::new(),
             api_key_input: String::new(),
             #[cfg(test)]
@@ -520,6 +527,7 @@ impl PresenterApp {
         let config = AgentConfig::new(self.agent_command.clone(), self.workspace_cwd.clone());
         self.acp = Some(AcpClient::spawn(config));
         self.acp_status = "Connecting...".to_string();
+        self.acp_connected = false;
     }
 
     fn open_file_dialog(&mut self) {
@@ -891,6 +899,7 @@ impl eframe::App for PresenterApp {
         self.render_center_document(ui);
         let ctx = ui.ctx();
         self.render_key_modal(ctx);
+        self.render_url_modal(ctx);
         self.render_permission_modal(ctx);
         self.render_elicitation_modal(ctx);
     }

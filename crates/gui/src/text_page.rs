@@ -80,6 +80,9 @@ pub(super) fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32, p: Palet
             ui.add_space(side_pad);
         }
         egui::Frame::new()
+            .fill(p.bg_page)
+            .stroke(theme::page_border(p))
+            .shadow(theme::page_shadow(p))
             .inner_margin(egui::Margin::symmetric(
                 (28.0 * scale).round() as i8,
                 (22.0 * scale).round() as i8,

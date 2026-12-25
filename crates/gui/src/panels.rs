@@ -7,7 +7,7 @@ impl PresenterApp {
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.theme.palette();
         let bar_frame = egui::Frame::new()
-            .fill(p.bg_sidebar)
+            .fill(p.bg_elevated)
             .stroke(egui::Stroke::new(1.0, p.border_subtle))
             .inner_margin(egui::Margin::symmetric(10, 6));
         egui::Panel::top("top_toolbar")
@@ -21,7 +21,7 @@ impl PresenterApp {
                     } else {
                         format!("Docs ({})", self.open_docs.len())
                     };
-                    if theme::icon_button(
+                    if theme::top_pill(
                         ui,
                         p,
                         theme::Icon::Docs,
@@ -35,7 +35,7 @@ impl PresenterApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let chat_resp = theme::icon_button(
+                        let chat_resp = theme::top_pill(
                             ui,
                             p,
                             theme::Icon::Chat,
@@ -87,62 +87,46 @@ impl PresenterApp {
                     ui.separator();
                     theme::section_label(ui, p, "Document Controls");
 
-                    let open_clicked = if let Some(tex) = theme::folder_icon_texture(ui.ctx()) {
-                        theme::texture_icon_button(
-                            ui,
-                            p,
-                            &tex,
-                            ui.available_width().max(40.0),
-                            "Open document...",
-                        )
-                        .clicked()
-                    } else {
-                        ui.add_sized(
-                            [ui.available_width().max(40.0), TOOLBAR_HEIGHT],
-                            egui::Button::new("Open Doc..."),
-                        )
-                        .clicked()
-                    };
+                    let mut open_clicked = false;
+                    let mut web_clicked = false;
+                    ui.horizontal(|ui| {
+                        let slot_size = theme::slot_size(ui, 2);
+                        open_clicked = if let Some(tex) = theme::folder_icon_texture(ui.ctx()) {
+                            theme::texture_icon_button(
+                                ui,
+                                p,
+                                &tex,
+                                slot_size,
+                                false,
+                                "Open document...",
+                            )
+                            .clicked()
+                        } else {
+                            ui.add_sized(slot_size, egui::Button::new("Open")).clicked()
+                        };
+                        web_clicked = if let Some(tex) = theme::web_icon_texture(ui.ctx()) {
+                            theme::texture_icon_button(
+                                ui,
+                                p,
+                                &tex,
+                                slot_size,
+                                self.show_url_modal,
+                                "Open web page...",
+                            )
+                            .clicked()
+                        } else {
+                            ui.add_sized(slot_size, egui::Button::new("Web")).clicked()
+                        };
+                    });
                     if open_clicked {
                         self.open_file_dialog();
                     }
-
-                    theme::control_group(ui, p, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let url_w = (ui.available_width() - 78.0).max(60.0);
-                            let url_response = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.url_input)
-                                        .hint_text("https://…")
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(url_w),
-                                )
-                                .on_hover_text(
-                                    "Load a web page: it is rendered on the canvas and the URL is \
-                                     shared with the ACP agent as prompt context",
-                                );
-                            let enter_pressed =
-                                ui.input(|input| input.key_pressed(egui::Key::Enter));
-                            let submit_url = theme::icon_button(
-                                ui,
-                                p,
-                                theme::Icon::Load,
-                                "Load",
-                                false,
-                                "Load the URL in the document viewer",
-                            )
-                            .clicked()
-                                || (enter_pressed
-                                    && (url_response.has_focus() || url_response.lost_focus()));
-                            if submit_url {
-                                let raw = self.url_input.trim().to_string();
-                                if !raw.is_empty() {
-                                    self.load_url(&raw);
-                                }
-                            }
-                        });
-                    });
+                    if web_clicked {
+                        self.show_url_modal = !self.show_url_modal;
+                        if self.show_url_modal {
+                            self.focus_url_input = true;
+                        }
+                    }
 
                     let active_snapshot = self.active_doc().map(|doc| {
                         (
@@ -576,71 +560,118 @@ impl PresenterApp {
                     .map(|id| format!("doc_viewport_{id}"))
                     .unwrap_or_else(|| "doc_viewport_empty".to_string());
                 egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
-                    if let Some(doc) = self.active_doc() {
-                        if let Some(texture) = &doc.page_texture {
-                            let size = page_display_size(
-                                texture.resolution_vec2(),
-                                doc.dpi,
-                                self.pixels_per_point,
-                            );
-                            let response = ui.image((texture.id(), size));
-                            if let Some(rect) = &doc.highlight_rect {
-                                let r = response.rect;
-                                let highlight = egui::Rect::from_min_size(
-                                    egui::pos2(
-                                        r.min.x + rect.x * r.width(),
-                                        r.min.y + rect.y * r.height(),
-                                    ),
-                                    egui::vec2(rect.width * r.width(), rect.height * r.height()),
-                                );
-                                ui.painter().rect_stroke(
-                                    highlight,
-                                    2.0_f32,
-                                    egui::Stroke::new(2.0_f32, p.highlight),
-                                    egui::StrokeKind::Inside,
-                                );
+                    // Gutter around the sheet so the page shadow has room and
+                    // the page reads as a floating surface, not the background.
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            if let Some(doc) = self.active_doc() {
+                                if let Some(texture) = &doc.page_texture {
+                                    let size = page_display_size(
+                                        texture.resolution_vec2(),
+                                        doc.dpi,
+                                        self.pixels_per_point,
+                                    );
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    theme::paint_page_shadow(ui, rect, p);
+                                    ui.painter().image(
+                                        texture.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                    theme::paint_page_border(ui, rect, p);
+                                    if let Some(highlight) = &doc.highlight_rect {
+                                        let marked = egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                rect.min.x + highlight.x * rect.width(),
+                                                rect.min.y + highlight.y * rect.height(),
+                                            ),
+                                            egui::vec2(
+                                                highlight.width * rect.width(),
+                                                highlight.height * rect.height(),
+                                            ),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            marked,
+                                            2.0_f32,
+                                            egui::Stroke::new(2.0_f32, p.highlight),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                } else if let Some(render) = &doc.rendered_page {
+                                    render_text_page(ui, &render.text, doc.dpi, p);
+                                } else {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Rendering {}...",
+                                                doc.info.title
+                                            ))
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                }
+                            } else {
+                                // Stack the empty state vertically — watermark, headline,
+                                // formats, primary action — so the copy never sits on top
+                                // of the illustration.
+                                let rect = ui.available_rect_before_wrap();
+                                let side =
+                                    (rect.width().min(rect.height()) * 0.45).clamp(120.0, 380.0);
+                                let stack_h = side + 96.0;
+                                let top_pad = ((rect.height() - stack_h) * 0.5).max(8.0);
+                                ui.add_space(top_pad);
+                                ui.vertical_centered(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(side, side),
+                                        egui::Sense::hover(),
+                                    );
+                                    if let Some(bg_tex) = theme::folder_bg_texture(ui.ctx()) {
+                                        // Plan spec: white @7% in Dark, charcoal @6%
+                                        // in Light — a quiet backdrop, not a focal point.
+                                        let tint = p.watermark;
+                                        ui.painter().image(
+                                            bg_tex.id(),
+                                            icon_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            tint,
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Open a document to begin")
+                                            .size(15.0)
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new("PDF, EPUB, HTML, Markdown, or plain text")
+                                            .small()
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add_space(12.0);
+                                    if ui
+                                        .add_sized(
+                                            [150.0, 32.0],
+                                            egui::Button::new(
+                                                RichText::new("Open File…").color(p.accent),
+                                            )
+                                            .fill(p.accent_tint),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_another = true;
+                                    }
+                                });
                             }
-                        } else if let Some(render) = &doc.rendered_page {
-                            render_text_page(ui, &render.text, doc.dpi, p);
-                        } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Rendering {}...", doc.info.title))
-                                        .color(p.text_muted),
-                                );
-                            });
-                        }
-                    } else {
-                        if let Some(bg_tex) = theme::folder_bg_texture(ui.ctx()) {
-                            let rect = ui.available_rect_before_wrap();
-                            let side = (rect.width().min(rect.height()) * 0.65).clamp(120.0, 640.0);
-                            let bg_rect =
-                                egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
-                            let tint = egui::Color32::from_rgba_unmultiplied(
-                                p.text_muted.r(),
-                                p.text_muted.g(),
-                                p.text_muted.b(),
-                                36,
-                            );
-                            ui.painter().image(
-                                bg_tex.id(),
-                                bg_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                tint,
-                            );
-                        }
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Open a PDF, EPUB, HTML, Markdown, or text file to begin.",
-                                )
-                                .color(p.text_muted),
-                            );
                         });
-                    }
                 });
             });
 
