@@ -87,15 +87,63 @@ impl PresenterApp {
                 )
                 .on_hover_text(&doc_banner);
                 ui.separator();
-                egui::Sides::new().show(
-                    ui,
-                    |ui| {
-                        theme::section_label(ui, p, "ACP Controls");
-                    },
-                    |ui| {
-                        theme::status_pill(ui, p, self.acp_connected, &self.acp_status);
-                    },
-                );
+                ui.horizontal_wrapped(|ui| {
+                    theme::section_label(ui, p, "ACP Controls");
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            let theme_button = theme::icon_button(
+                                ui,
+                                p,
+                                theme::Icon::Theme,
+                                "",
+                                false,
+                                &format!("Theme: {} — click to change", self.theme.label()),
+                            );
+                            egui::Popup::menu(&theme_button)
+                                .width(160.0)
+                                .align(egui::RectAlign::BOTTOM_END)
+                                .align_alternatives(&[egui::RectAlign::TOP_END])
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(p.bg_elevated)
+                                        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(6, 6))
+                                        .shadow(theme::page_shadow(p)),
+                                )
+                                .show(|ui| {
+                                    for mode in ThemeMode::ALL {
+                                        let selected = self.theme == mode;
+                                        let caption = if selected {
+                                            format!("✓  {}", mode.label())
+                                        } else {
+                                            format!("    {}", mode.label())
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 32.0],
+                                                egui::Button::selectable(selected, caption),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.theme = mode;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            theme::status_pill(ui, p, self.acp_connected, &self.acp_status);
+                            if let Some(usage) = &self.usage {
+                                let usage_short = if usage.size > 0 {
+                                    format!("{}k / {}k", usage.used / 1000, usage.size / 1000)
+                                } else {
+                                    "0 / 0".to_string()
+                                };
+                                theme::render_badge(ui, p, &usage_short);
+                            }
+                        },
+                    );
+                });
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -327,62 +375,6 @@ impl PresenterApp {
                         }
                     }
                 }
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if let Some(usage) = &self.usage {
-                        let usage_short = if usage.size > 0 {
-                            format!("{}k / {}k", usage.used / 1000, usage.size / 1000)
-                        } else {
-                            "0 / 0".to_string()
-                        };
-                        theme::render_badge(ui, p, &usage_short);
-                    }
-                    let theme_button = theme::icon_button(
-                        ui,
-                        p,
-                        theme::Icon::Theme,
-                        "",
-                        false,
-                        &format!("Theme: {} — click to change", self.theme.label()),
-                    );
-                    // Elevated floating surface: shadow + hairline, comfortable
-                    // hit targets and a checkmark on the active theme. Opens over
-                    // the controls instead of down onto the chat log, flipping
-                    // below only when there is no room above.
-                    egui::Popup::menu(&theme_button)
-                        .width(160.0)
-                        .align(egui::RectAlign::TOP_START)
-                        .align_alternatives(&[egui::RectAlign::BOTTOM_START])
-                        .frame(
-                            egui::Frame::new()
-                                .fill(p.bg_elevated)
-                                .stroke(egui::Stroke::new(1.0, p.border_subtle))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(6, 6))
-                                .shadow(theme::page_shadow(p)),
-                        )
-                        .show(|ui| {
-                            for mode in ThemeMode::ALL {
-                                let selected = self.theme == mode;
-                                let caption = if selected {
-                                    format!("✓  {}", mode.label())
-                                } else {
-                                    format!("    {}", mode.label())
-                                };
-                                if ui
-                                    .add_sized(
-                                        [ui.available_width(), 32.0],
-                                        egui::Button::selectable(selected, caption),
-                                    )
-                                    .clicked()
-                                {
-                                    self.theme = mode;
-                                    ui.close();
-                                }
-                            }
-                        });
-                });
 
                 ui.separator();
 

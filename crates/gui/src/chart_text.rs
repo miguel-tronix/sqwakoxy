@@ -30,7 +30,7 @@ pub(super) struct ChartPalette {
 }
 
 impl ChartPalette {
-    const DARK: Self = Self {
+    pub(super) const DARK: Self = Self {
         red: BAR_RED,
         green: BAR_GREEN,
         blue: BAR_BLUE,
@@ -179,6 +179,57 @@ pub(super) fn build_chat_layout_job_with_palette(
                 );
             }
             in_code_block = !in_code_block;
+        } else if !in_code_block
+            && !use_mono
+            && !raw_line.contains('\x1b')
+            && is_markdown_rule(trimmed)
+        {
+            flush(&mut job, &mut buffer, current_format.take());
+            job.append(
+                "────────────────────────",
+                0.0,
+                egui::TextFormat {
+                    font_id: prop_font.clone(),
+                    color: palette.fence,
+                    ..Default::default()
+                },
+            );
+        } else if !in_code_block
+            && !use_mono
+            && !raw_line.contains('\x1b')
+            && let Some((level, heading_text)) = parse_markdown_heading(trimmed)
+        {
+            flush(&mut job, &mut buffer, current_format.take());
+            let bump = match level {
+                1 => 4.0,
+                2 => 2.5,
+                3 => 1.5,
+                _ => 0.5,
+            };
+            let heading_font = egui::FontId::new(prop_font.size + bump, prop_font.family.clone());
+            append_markdown_spans(
+                &mut job,
+                heading_text,
+                &heading_font,
+                &mono_font,
+                strong_text_color(default_color),
+                palette,
+            );
+        } else if !in_code_block
+            && !use_mono
+            && !raw_line.contains('\x1b')
+            && !has_special_chart_chars(clean)
+            && has_inline_markdown(clean)
+        {
+            flush(&mut job, &mut buffer, current_format.take());
+            append_markdown_spans(
+                &mut job,
+                clean,
+                &prop_font,
+                &mono_font,
+                default_color,
+                palette,
+            );
         } else {
             append_styled_line(
                 raw_line,
@@ -565,5 +616,121 @@ pub(super) fn apply_sgr_params(
             _ => {}
         }
         i += 1;
+    }
+}
+
+fn strong_text_color(default_color: Color32) -> Color32 {
+    if default_color.r() > 128 {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+fn is_markdown_rule(trimmed: &str) -> bool {
+    matches!(trimmed, "---" | "***" | "___")
+}
+
+fn parse_markdown_heading(trimmed: &str) -> Option<(u8, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=4).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        Some((hashes as u8, trimmed[hashes + 1..].trim_start()))
+    } else {
+        None
+    }
+}
+
+fn has_special_chart_chars(line: &str) -> bool {
+    line.chars().any(|ch| {
+        explicit_colored_symbol(ch, ChartPalette::DARK).is_some()
+            || is_primary_filled_bar_char(ch)
+            || is_hollow_or_shade_track(ch)
+    })
+}
+
+fn has_inline_markdown(line: &str) -> bool {
+    line.contains("**") || line.contains('`') || line.contains('*')
+}
+
+fn append_markdown_spans(
+    job: &mut egui::text::LayoutJob,
+    line: &str,
+    prop_font: &egui::FontId,
+    mono_font: &egui::FontId,
+    default_color: Color32,
+    palette: ChartPalette,
+) {
+    let bold_color = strong_text_color(default_color);
+    let code_bg = Color32::from_rgba_unmultiplied(128, 128, 128, 32);
+    let mut rest = line;
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("`")
+            && let Some(end) = after.find('`')
+            && end > 0
+        {
+            job.append(
+                &after[..end],
+                0.0,
+                egui::TextFormat {
+                    font_id: mono_font.clone(),
+                    color: palette.teal,
+                    background: code_bg,
+                    ..Default::default()
+                },
+            );
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            job.append(
+                &after[..end],
+                0.0,
+                egui::TextFormat {
+                    font_id: prop_font.clone(),
+                    color: bold_color,
+                    ..Default::default()
+                },
+            );
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && !after.starts_with('*')
+            && !after.starts_with(' ')
+            && let Some(end) = after.find('*')
+            && end > 0
+        {
+            job.append(
+                &after[..end],
+                0.0,
+                egui::TextFormat {
+                    font_id: prop_font.clone(),
+                    color: default_color,
+                    italics: true,
+                    ..Default::default()
+                },
+            );
+            rest = &after[end + 1..];
+            continue;
+        }
+
+        // Advance to the next potential markdown delimiter (at least one char).
+        let next_del = rest[1..]
+            .find(['`', '*'])
+            .map_or(rest.len(), |idx| idx + 1);
+        job.append(
+            &rest[..next_del],
+            0.0,
+            egui::TextFormat {
+                font_id: prop_font.clone(),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        rest = &rest[next_del..];
     }
 }

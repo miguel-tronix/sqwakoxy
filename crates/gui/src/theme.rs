@@ -227,9 +227,9 @@ impl ThemeMode {
 
         v.selection.bg_fill = p.accent_tint;
         // egui outlines focused text fields with `selection.stroke`, and
-        // selected buttons take it as their text color. The Bullhorn spec
-        // gives focus to cyan ("status, focus"), so it lands here at 2px.
-        v.selection.stroke = Stroke::new(2.0, p.status_ok);
+        // selected buttons take it as their text color. Use the theme's
+        // primary accent so focus rings match the active UI palette.
+        v.selection.stroke = Stroke::new(1.5, p.accent);
 
         v.widgets.noninteractive.bg_fill = p.bg_sidebar;
         v.widgets.noninteractive.weak_bg_fill = p.bg_recessed;

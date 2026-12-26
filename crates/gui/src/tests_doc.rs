@@ -776,3 +776,30 @@ fn agent_seek_request_jumps_the_canvas_and_replies() {
     });
     let _ = fs::remove_file(path);
 }
+
+#[test]
+fn chat_markdown_renders_headings_rules_bold_italics_and_inline_code() {
+    let job = build_chat_layout_job_with_palette(
+        "### Summary\nUse `quarkus-smallrye` for **MicroProfile** (*Section 7.8*).\n---",
+        Color32::from_rgb(228, 228, 231),
+        FontId::proportional(14.0),
+        FontId::monospace(14.0),
+        ChartPalette::DARK,
+    );
+    assert!(!job.text.contains("###"));
+    assert!(!job.text.contains("**"));
+    assert!(!job.text.contains("`"));
+    assert!(job.text.contains("Summary"));
+    assert!(job.text.contains("────────"));
+    assert!(job.sections.iter().any(|s| s.format.italics));
+    assert!(
+        job.sections
+            .iter()
+            .any(|s| s.format.font_id == FontId::monospace(14.0))
+    );
+    assert!(
+        job.sections
+            .iter()
+            .any(|s| s.format.color == Color32::WHITE)
+    );
+}
