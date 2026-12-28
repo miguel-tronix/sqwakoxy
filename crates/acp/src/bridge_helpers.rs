@@ -132,9 +132,7 @@ pub(crate) fn handle_notification(shared: &Shared, notification: AgentNotificati
 fn handle_session_notification(shared: &Shared, notification: SessionNotification) {
     let session_id = notification.session_id.to_string();
     let update = match notification.update {
-        SessionUpdate::AgentMessageChunk(chunk) => {
-            UiUpdate::AgentMessage(convert::content_text(&chunk.content))
-        }
+        SessionUpdate::AgentMessageChunk(chunk) => convert::agent_message_update(&chunk.content),
         SessionUpdate::AgentThoughtChunk(chunk) => {
             UiUpdate::AgentThought(convert::content_text(&chunk.content))
         }

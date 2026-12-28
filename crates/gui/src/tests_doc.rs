@@ -10,6 +10,7 @@ use sqwakvox_acp::{
 };
 use sqwakvox_doc::{DocId, DocInfo};
 
+use super::chat_pane::chat_image_texture;
 use super::{
     AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChartPalette, ChatItem, OpenDocument,
     PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode, build_chat_layout_job_with_fonts,
@@ -775,6 +776,27 @@ fn agent_seek_request_jumps_the_canvas_and_replies() {
             .is_some_and(|render| render.page == 3)
     });
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn agent_image_update_adds_renderable_image_chat_item() {
+    let mut app = PresenterApp::new_disconnected(Vec::new());
+    app.handle_ui_update(UiUpdate::AgentImage {
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            .to_string(),
+        mime_type: "image/png".to_string(),
+        uri: Some("https://example.com/chart.png".to_string()),
+    });
+
+    match app.active_chat().last().expect("image chat item") {
+        ChatItem::Image(image) => {
+            assert_eq!(image.uri.as_deref(), Some("https://example.com/chart.png"));
+            assert_eq!(image.mime_type, "image/png");
+            let ctx = egui::Context::default();
+            assert!(chat_image_texture(&ctx, image).is_some());
+        }
+        other => panic!("expected image chat item, got {other:?}"),
+    }
 }
 
 #[test]

@@ -11,6 +11,55 @@ use crate::theme::{self, TOOLBAR_HEIGHT, ThemeMode};
 
 use super::*;
 
+fn render_chat_image(ui: &mut egui::Ui, image: &ChatImage) {
+    let Some(texture) = chat_image_texture(ui.ctx(), image) else {
+        ui.label(RichText::new(format!("[image: {}]", image.mime_type)).weak());
+        return;
+    };
+    let natural = texture.resolution_vec2();
+    let max_width = ui.available_width().max(1.0);
+    let scale = if natural.x > max_width {
+        max_width / natural.x
+    } else {
+        1.0
+    };
+    let size = natural * scale;
+    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+        texture.id(),
+        size,
+    )));
+    if let Some(uri) = &image.uri {
+        ui.hyperlink_to("source", uri);
+    }
+}
+
+pub(super) fn chat_image_texture(
+    ctx: &egui::Context,
+    image: &ChatImage,
+) -> Option<egui::TextureHandle> {
+    let cache_id = egui::Id::NULL.with(("sqwakvox-chat-image", image.id));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(cache_id)) {
+        return cached;
+    }
+    let handle = (|| {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image.data.as_ref())
+            .ok()?;
+        let decoded = image::load_from_memory(&bytes).ok()?;
+        let rgba = decoded.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        Some(ctx.load_texture(
+            format!("sqwakvox-chat-image-{}", image.id),
+            color_image,
+            egui::TextureOptions::LINEAR,
+        ))
+    })();
+    ctx.data_mut(|data| data.insert_temp(cache_id, handle.clone()));
+    handle
+}
+
 impl PresenterApp {
     pub(super) fn render_right_chat_pane(&mut self, ui: &mut egui::Ui) {
         let p = self.theme.palette();
@@ -569,6 +618,12 @@ impl PresenterApp {
                                             theme::card(ui, p, |ui| {
                                                 theme::inline_label(ui, p, "Agent");
                                                 render_chat_text(ui, text, false, dark_mode);
+                                            });
+                                        }
+                                        ChatItem::Image(image) => {
+                                            theme::card(ui, p, |ui| {
+                                                theme::inline_label(ui, p, "Agent");
+                                                render_chat_image(ui, image);
                                             });
                                         }
                                         ChatItem::Thought(text) => {

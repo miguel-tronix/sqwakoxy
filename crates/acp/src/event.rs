@@ -236,6 +236,12 @@ pub struct ElicitationRequestView {
 pub enum UiUpdate {
     UserMessage(String),
     AgentMessage(String),
+    /// An inline image block sent by the agent (base64 payload + MIME type).
+    AgentImage {
+        data: String,
+        mime_type: String,
+        uri: Option<String>,
+    },
     AgentThought(String),
     ToolCall(ToolCallView),
     ToolCallUpdate(ToolCallUpdateView),

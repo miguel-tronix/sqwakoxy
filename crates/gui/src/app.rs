@@ -143,10 +143,37 @@ struct AgentDocEntry {
     page_range: Option<(u32, u32)>,
 }
 
+/// A base64 image block received from the agent, shared cheaply across frames.
+#[derive(Clone, Debug)]
+struct ChatImage {
+    id: u64,
+    data: Arc<str>,
+    mime_type: String,
+    uri: Option<String>,
+}
+
+impl ChatImage {
+    fn new(data: String, mime_type: String, uri: Option<String>) -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        mime_type.hash(&mut hasher);
+        Self {
+            id: hasher.finish(),
+            data: Arc::from(data),
+            mime_type,
+            uri,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ChatItem {
     User(String),
     Agent(String),
+    Image(ChatImage),
     Thought(String),
     Tool(Box<ToolCallView>),
     SessionMessage {

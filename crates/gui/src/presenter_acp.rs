@@ -716,6 +716,14 @@ impl PresenterApp {
                     chat.push(ChatItem::Agent(chunk));
                 }
             }
+            UiUpdate::AgentImage {
+                data,
+                mime_type,
+                uri,
+            } => {
+                self.turn_chat_mut()
+                    .push(ChatItem::Image(ChatImage::new(data, mime_type, uri)));
+            }
             UiUpdate::AgentThought(chunk) => {
                 let chat = self.turn_chat_mut();
                 if let Some(ChatItem::Thought(existing)) = chat.last_mut() {
