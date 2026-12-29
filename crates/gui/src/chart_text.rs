@@ -60,7 +60,7 @@ impl ChartPalette {
         fence: Color32::from_rgb(110, 120, 135),
     };
 
-    fn for_dark_mode(dark_mode: bool) -> Self {
+    pub(super) fn for_dark_mode(dark_mode: bool) -> Self {
         if dark_mode { Self::DARK } else { Self::LIGHT }
     }
 }

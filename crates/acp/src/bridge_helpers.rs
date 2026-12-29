@@ -244,6 +244,7 @@ pub(crate) fn agent_capabilities_view(capabilities: &AgentCapabilities) -> Agent
 pub(crate) fn document_capabilities() -> serde_json::Map<String, Value> {
     let mut document = serde_json::Map::new();
     document.insert("version".into(), Value::from(1));
+    document.insert("historyReplay".into(), Value::Bool(true));
     document.insert(
         "methods".into(),
         Value::Array(
@@ -339,4 +340,22 @@ fn link_label(url: &str) -> String {
         label.push('…');
     }
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::document_capabilities;
+
+    #[test]
+    fn document_capabilities_advertises_history_replay() {
+        let meta = document_capabilities();
+        let doc = meta
+            .get("_document")
+            .and_then(|v| v.as_object())
+            .expect("_document capability");
+        assert_eq!(
+            doc.get("historyReplay").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
 }

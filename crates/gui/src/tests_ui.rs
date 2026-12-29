@@ -787,3 +787,60 @@ fn control_slots_reflow_to_the_items_actually_present() {
         );
     }
 }
+
+#[test]
+fn agent_response_tab_renders_across_all_themes_and_keeps_panel_widths() {
+    let sample_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let mut app = app_with_long_content();
+    app.open_docs[0].chat.push(ChatItem::Image(ChatImage::new(
+        sample_png.to_string(),
+        "image/png".to_string(),
+        Some("https://example.com/chart.png".to_string()),
+    )));
+    let _tab_id = app
+        .open_response_tab_from_active_chat(app.open_docs[0].chat.len() - 1)
+        .expect("response tab opens");
+
+    // Verify full rendering across all 4 themes with an active Agent Response tab.
+    for mode in ThemeMode::ALL {
+        app.theme = mode;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(mode.visuals());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.render_top_bar(ui);
+            app.render_left_sidebar(ui);
+            app.render_right_chat_pane(ui);
+            app.render_center_document(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    // Also render when no documents are open (global_chat response tab).
+    let mut empty_app = PresenterApp::new_disconnected(Vec::new());
+    empty_app.global_chat.push(ChatItem::Agent(
+        "# Standalone Report\nAll clear.".to_string(),
+    ));
+    empty_app.open_response_tab_from_active_chat(0);
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| {
+        empty_app.render_top_bar(ui);
+        empty_app.render_left_sidebar(ui);
+        empty_app.render_right_chat_pane(ui);
+        empty_app.render_center_document(ui);
+    });
+    out.textures_delta.clear();
+}

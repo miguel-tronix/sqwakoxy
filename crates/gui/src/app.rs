@@ -216,6 +216,10 @@ pub struct PresenterApp {
     doc_waker_installed: bool,
     open_docs: Vec<OpenDocument>,
     active_doc_id: Option<DocId>,
+    response_tabs: Vec<AgentResponseTab>,
+    active_response_tab: Option<ResponseTabId>,
+    next_response_tab_id: u64,
+    selected_chat_response: Option<ResponseSourceKey>,
     page_input: String,
     default_dpi: u32,
     /// Zoom × native scale of the current frame; page renders are sized against it.
@@ -301,6 +305,10 @@ impl PresenterApp {
             doc_waker_installed: false,
             open_docs: Vec::new(),
             active_doc_id: None,
+            response_tabs: Vec::new(),
+            active_response_tab: None,
+            next_response_tab_id: 1,
+            selected_chat_response: None,
             page_input: "1".to_string(),
             default_dpi: 120,
             pixels_per_point: 1.0,
@@ -487,8 +495,127 @@ impl PresenterApp {
         for doc in &mut self.open_docs {
             doc.chat.clear();
         }
+        for tab in &mut self.response_tabs {
+            tab.source_key = None;
+        }
+        self.selected_chat_response = None;
         self.active_turn_doc_id = None;
         self.turn_chat_start = 0;
+    }
+
+    fn active_doc_label(&self) -> String {
+        self.active_doc()
+            .map(|doc| self.tab_label(doc))
+            .unwrap_or_else(|| "General (no document)".to_string())
+    }
+
+    fn tab_id_for_source_key(&self, key: &ResponseSourceKey) -> Option<ResponseTabId> {
+        self.response_tabs
+            .iter()
+            .find(|tab| tab.source_key.as_ref() == Some(key))
+            .map(|tab| tab.id)
+    }
+
+    fn open_response_group(&mut self, group: ResponseGroup) -> ResponseTabId {
+        if let Some(existing) = self
+            .response_tabs
+            .iter_mut()
+            .find(|tab| tab.source_key.as_ref() == Some(&group.source_key))
+        {
+            existing.blocks = group.blocks;
+            existing.prompt_preview = group.prompt_preview;
+            let id = existing.id;
+            self.active_response_tab = Some(id);
+            return id;
+        }
+
+        let seq = self.next_response_tab_id;
+        self.next_response_tab_id = self.next_response_tab_id.saturating_add(1);
+        let id = ResponseTabId(seq);
+        let title = derive_response_title(&group.blocks, seq);
+        let source_doc_label = match &group.source_key.doc_id {
+            Some(doc_id) => self
+                .doc_by_id(doc_id)
+                .map(|doc| self.tab_label(doc))
+                .unwrap_or_else(|| "Closed document".to_string()),
+            None => "General (no document)".to_string(),
+        };
+        self.response_tabs.push(AgentResponseTab {
+            id,
+            title,
+            source_doc_label,
+            prompt_preview: group.prompt_preview,
+            source_key: Some(group.source_key),
+            blocks: group.blocks,
+            zoom: ResponseZoom::FitWidth,
+            text_scale: 1.0,
+            last_error: None,
+        });
+        self.active_response_tab = Some(id);
+        id
+    }
+
+    fn open_response_tab_from_active_chat(&mut self, item_idx: usize) -> Option<ResponseTabId> {
+        let doc_id = self.active_doc_id.clone();
+        let group = ResponseGroup::build(self.active_chat(), item_idx, doc_id)?;
+        Some(self.open_response_group(group))
+    }
+
+    fn open_single_image_tab_from_active_chat(&mut self, item_idx: usize) -> Option<ResponseTabId> {
+        let doc_id = self.active_doc_id.clone();
+        let group = ResponseGroup::build_single_image(self.active_chat(), item_idx, doc_id)?;
+        Some(self.open_response_group(group))
+    }
+
+    fn activate_response_tab(&mut self, tab_id: ResponseTabId) {
+        if self.response_tabs.iter().any(|tab| tab.id == tab_id) {
+            self.active_response_tab = Some(tab_id);
+        }
+    }
+
+    fn close_response_tab(&mut self, tab_id: ResponseTabId) {
+        let Some(idx) = self.response_tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.response_tabs.remove(idx);
+        if self.active_response_tab == Some(tab_id) {
+            self.active_response_tab = self
+                .response_tabs
+                .get(idx.min(self.response_tabs.len().saturating_sub(1)))
+                .map(|tab| tab.id);
+        }
+    }
+
+    fn refresh_streaming_response_tabs(&mut self) {
+        let turn_doc_id = self.active_turn_doc_id.clone();
+        let turn_chat_start = self.turn_chat_start;
+        let matching_indices: Vec<usize> = self
+            .response_tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tab)| {
+                let key = tab.source_key.as_ref()?;
+                (key.single_image_id.is_none()
+                    && key.doc_id == turn_doc_id
+                    && key.turn_anchor_idx >= turn_chat_start)
+                    .then_some(idx)
+            })
+            .collect();
+        if matching_indices.is_empty() {
+            return;
+        }
+        let chat = self.chat_for_doc(turn_doc_id.as_ref()).to_vec();
+        for idx in matching_indices {
+            let anchor = self.response_tabs[idx]
+                .source_key
+                .as_ref()
+                .map(|key| key.turn_anchor_idx);
+            if let Some(anchor) = anchor
+                && let Some(group) = ResponseGroup::build(&chat, anchor, turn_doc_id.clone())
+            {
+                self.response_tabs[idx].blocks = group.blocks;
+            }
+        }
     }
 
     fn current_expert_area(&self) -> Option<String> {
@@ -669,6 +796,7 @@ impl PresenterApp {
 
         let already_active = self.active_doc_id.as_ref() == Some(doc_id);
         self.active_doc_id = Some(doc_id.clone());
+        self.active_response_tab = None;
         self.page_input = current_page.to_string();
         self.doc_status = status_summary;
         // Keep the address bar in step with a web page that became active.
@@ -942,11 +1070,16 @@ mod panels;
 mod parsing;
 #[path = "presenter_acp.rs"]
 mod presenter_acp;
+#[path = "response_tab.rs"]
+mod response_tab;
+#[path = "response_view.rs"]
+mod response_view;
 #[path = "text_page.rs"]
 mod text_page;
 
 use chart_text::*;
 use parsing::*;
+use response_tab::*;
 pub use text_page::configure_fonts;
 use text_page::*;
 

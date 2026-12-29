@@ -281,6 +281,7 @@ impl PresenterApp {
 
                 if activate || self.active_doc_id.is_none() {
                     self.active_doc_id = Some(doc_id.clone());
+                    self.active_response_tab = None;
                     self.page_input = target_page.to_string();
                     self.doc_status = status_summary;
                     // The address bar shows the page that is on screen.
@@ -715,6 +716,7 @@ impl PresenterApp {
                 } else {
                     chat.push(ChatItem::Agent(chunk));
                 }
+                self.refresh_streaming_response_tabs();
             }
             UiUpdate::AgentImage {
                 data,
@@ -723,6 +725,7 @@ impl PresenterApp {
             } => {
                 self.turn_chat_mut()
                     .push(ChatItem::Image(ChatImage::new(data, mime_type, uri)));
+                self.refresh_streaming_response_tabs();
             }
             UiUpdate::AgentThought(chunk) => {
                 let chat = self.turn_chat_mut();
@@ -801,6 +804,7 @@ impl PresenterApp {
                         quiet_on_error: false,
                     });
                 } else if let Some(active_id) = self.active_doc_id.clone() {
+                    self.active_response_tab = None;
                     self.seek_and_render(&active_id, page);
                     if let Some(doc) = self.doc_by_id_mut(&active_id) {
                         doc.highlight_rect = rect;
