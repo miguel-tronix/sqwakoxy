@@ -132,9 +132,7 @@ pub(crate) fn handle_notification(shared: &Shared, notification: AgentNotificati
 fn handle_session_notification(shared: &Shared, notification: SessionNotification) {
     let session_id = notification.session_id.to_string();
     let update = match notification.update {
-        SessionUpdate::AgentMessageChunk(chunk) => {
-            UiUpdate::AgentMessage(convert::content_text(&chunk.content))
-        }
+        SessionUpdate::AgentMessageChunk(chunk) => convert::agent_message_update(&chunk.content),
         SessionUpdate::AgentThoughtChunk(chunk) => {
             UiUpdate::AgentThought(convert::content_text(&chunk.content))
         }
@@ -246,6 +244,7 @@ pub(crate) fn agent_capabilities_view(capabilities: &AgentCapabilities) -> Agent
 pub(crate) fn document_capabilities() -> serde_json::Map<String, Value> {
     let mut document = serde_json::Map::new();
     document.insert("version".into(), Value::from(1));
+    document.insert("historyReplay".into(), Value::Bool(true));
     document.insert(
         "methods".into(),
         Value::Array(
@@ -341,4 +340,22 @@ fn link_label(url: &str) -> String {
         label.push('…');
     }
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::document_capabilities;
+
+    #[test]
+    fn document_capabilities_advertises_history_replay() {
+        let meta = document_capabilities();
+        let doc = meta
+            .get("_document")
+            .and_then(|v| v.as_object())
+            .expect("_document capability");
+        assert_eq!(
+            doc.get("historyReplay").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
 }

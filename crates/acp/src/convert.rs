@@ -39,6 +39,19 @@ pub fn content_text(block: &ContentBlock) -> String {
     }
 }
 
+/// Convert an agent message content block into the matching UI update.
+#[must_use]
+pub fn agent_message_update(block: &ContentBlock) -> UiUpdate {
+    match block {
+        ContentBlock::Image(image) => UiUpdate::AgentImage {
+            data: image.data.clone(),
+            mime_type: image.mime_type.clone(),
+            uri: image.uri.clone(),
+        },
+        other => UiUpdate::AgentMessage(content_text(other)),
+    }
+}
+
 fn tool_kind_name(kind: ToolKind) -> String {
     match kind {
         ToolKind::Read => "read",
@@ -438,5 +451,41 @@ fn property_info(
             None,
             ElicitationFieldKind::Unsupported(format!("{other:?}")),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, TextContent};
+
+    use super::agent_message_update;
+    use crate::event::UiUpdate;
+
+    #[test]
+    fn agent_image_block_becomes_agent_image_update() {
+        let mut image = ImageContent::new("aGVsbG8=", "image/jpeg");
+        image.uri = Some("https://example.com/chart.jpg".to_string());
+        let block = ContentBlock::Image(image);
+        match agent_message_update(&block) {
+            UiUpdate::AgentImage {
+                data,
+                mime_type,
+                uri,
+            } => {
+                assert_eq!(data, "aGVsbG8=");
+                assert_eq!(mime_type, "image/jpeg");
+                assert_eq!(uri.as_deref(), Some("https://example.com/chart.jpg"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_text_block_still_becomes_agent_message_update() {
+        let block = ContentBlock::Text(TextContent::new("chart follows"));
+        match agent_message_update(&block) {
+            UiUpdate::AgentMessage(text) => assert_eq!(text, "chart follows"),
+            other => panic!("unexpected update: {other:?}"),
+        }
     }
 }

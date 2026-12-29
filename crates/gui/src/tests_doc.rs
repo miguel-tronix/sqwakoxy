@@ -6,16 +6,19 @@ use eframe::egui::{self, Color32, FontFamily, FontId};
 use sqwakvox_acp::doc as acp_doc;
 use sqwakvox_acp::{
     AcpEvent, ConfigOptionChoiceView, ConfigOptionKindView, ConfigOptionView, ContextScope,
-    DocRequest, RectView, UiUpdate,
+    DocRequest, RectView, ToolCallView, UiUpdate,
 };
 use sqwakvox_doc::{DocId, DocInfo};
 
+use super::chat_pane::chat_image_texture;
 use super::{
-    AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChartPalette, ChatItem, OpenDocument,
-    PresenterApp, SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode, build_chat_layout_job_with_fonts,
-    build_chat_layout_job_with_palette, default_agent_command_from_env, effective_render_dpi,
-    ensure_proportional_hack_fallback, format_open_command, install_system_sans_font,
-    page_display_size, parse_active_docs_range, parse_agent_docs_list, redact_key_command,
+    AgentDocEntry, BAR_BLUE, BAR_GREEN, BAR_RED, BAR_TRACK, ChartPalette, ChatImage, ChatItem,
+    ImageSaveError, OpenDocument, PresenterApp, ResponseBlock, ResponseGroup, ResponseZoom,
+    SYSTEM_SANS_CANDIDATES, SyncKind, ThemeMode, build_chat_layout_job_with_fonts,
+    build_chat_layout_job_with_palette, default_agent_command_from_env, default_image_filename,
+    derive_response_title, effective_render_dpi, ensure_proportional_hack_fallback,
+    format_open_command, image_display_size, install_system_sans_font, page_display_size,
+    parse_active_docs_range, parse_agent_docs_list, redact_key_command, save_image_to_path,
 };
 
 pub(super) fn temp_doc(name: &str, body: &str) -> PathBuf {
@@ -778,6 +781,27 @@ fn agent_seek_request_jumps_the_canvas_and_replies() {
 }
 
 #[test]
+fn agent_image_update_adds_renderable_image_chat_item() {
+    let mut app = PresenterApp::new_disconnected(Vec::new());
+    app.handle_ui_update(UiUpdate::AgentImage {
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            .to_string(),
+        mime_type: "image/png".to_string(),
+        uri: Some("https://example.com/chart.png".to_string()),
+    });
+
+    match app.active_chat().last().expect("image chat item") {
+        ChatItem::Image(image) => {
+            assert_eq!(image.uri.as_deref(), Some("https://example.com/chart.png"));
+            assert_eq!(image.mime_type, "image/png");
+            let ctx = egui::Context::default();
+            assert!(chat_image_texture(&ctx, image).is_some());
+        }
+        other => panic!("expected image chat item, got {other:?}"),
+    }
+}
+
+#[test]
 fn chat_markdown_renders_headings_rules_bold_italics_and_inline_code() {
     let job = build_chat_layout_job_with_palette(
         "### Summary\nUse `quarkus-smallrye` for **MicroProfile** (*Section 7.8*).\n---",
@@ -802,4 +826,228 @@ fn chat_markdown_renders_headings_rules_bold_italics_and_inline_code() {
             .iter()
             .any(|s| s.format.color == Color32::WHITE)
     );
+}
+
+// -----------------------------------------------------------------------
+// Agent Response tab pure domain logic, export & lifecycle
+// -----------------------------------------------------------------------
+
+const SAMPLE_PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[test]
+fn response_group_collects_only_agent_and_image_blocks_in_turn() {
+    let img = ChatImage::new(
+        SAMPLE_PNG_1X1.to_string(),
+        "image/png".to_string(),
+        Some("https://example.com/q4.png".to_string()),
+    );
+    let chat = vec![
+        ChatItem::User("Earlier question".to_string()),
+        ChatItem::Agent("Earlier answer".to_string()),
+        ChatItem::User("Compare Q3 and Q4 revenue\nInclude chart.".to_string()),
+        ChatItem::Thought("Checking numbers".to_string()),
+        ChatItem::Tool(Box::new(ToolCallView {
+            tool_call_id: "t1".to_string(),
+            title: "plot".to_string(),
+            ..Default::default()
+        })),
+        ChatItem::Agent("## Q4 Revenue\nUp 12%.".to_string()),
+        ChatItem::Image(img.clone()),
+        ChatItem::Notice {
+            severity: "info".to_string(),
+            title: "done".to_string(),
+            description: None,
+        },
+        ChatItem::Agent("Takeaway: growth accelerated.".to_string()),
+        ChatItem::User("Next question".to_string()),
+        ChatItem::Agent("Next answer".to_string()),
+    ];
+
+    let doc_id = DocId::new("doc-fin");
+    let group = ResponseGroup::build(&chat, 6, Some(doc_id.clone())).expect("response group");
+    assert_eq!(group.source_key.doc_id.as_ref(), Some(&doc_id));
+    assert_eq!(group.source_key.turn_anchor_idx, 5);
+    assert_eq!(group.source_key.single_image_id, None);
+    assert_eq!(
+        group.prompt_preview.as_deref(),
+        Some("Compare Q3 and Q4 revenue")
+    );
+    assert_eq!(group.blocks.len(), 3);
+    assert!(matches!(&group.blocks[0], ResponseBlock::Text(t) if t.contains("Q4 Revenue")));
+    assert!(matches!(&group.blocks[1], ResponseBlock::Image(i) if i.id == img.id));
+    assert!(matches!(&group.blocks[2], ResponseBlock::Text(t) if t.contains("Takeaway")));
+
+    // Out-of-bounds and non-agent turns return None.
+    assert!(ResponseGroup::build(&chat, 99, None).is_none());
+    let empty_turn = vec![ChatItem::User("hello".to_string())];
+    assert!(ResponseGroup::build(&empty_turn, 0, None).is_none());
+
+    // Single-image group isolates just that image.
+    let single =
+        ResponseGroup::build_single_image(&chat, 6, Some(doc_id)).expect("single image group");
+    assert_eq!(single.source_key.single_image_id, Some(img.id));
+    assert_eq!(single.blocks.len(), 1);
+    assert!(matches!(&single.blocks[0], ResponseBlock::Image(i) if i.id == img.id));
+    assert!(ResponseGroup::build_single_image(&chat, 5, None).is_none());
+}
+
+#[test]
+fn response_title_prefers_heading_then_prose_then_uri_then_fallback() {
+    let heading_blocks = vec![ResponseBlock::Text(
+        "## **Quarterly** Outlook\nDetails".to_string(),
+    )];
+    assert_eq!(
+        derive_response_title(&heading_blocks, 1),
+        "Quarterly Outlook"
+    );
+
+    let prose_blocks = vec![ResponseBlock::Text("See `summary` below.".to_string())];
+    assert_eq!(
+        derive_response_title(&prose_blocks, 2),
+        "See summary below."
+    );
+
+    let img_with_uri = vec![ResponseBlock::Image(ChatImage::new(
+        SAMPLE_PNG_1X1.to_string(),
+        "image/png".to_string(),
+        Some("https://example.com/charts/margin.png?v=2".to_string()),
+    ))];
+    assert_eq!(derive_response_title(&img_with_uri, 3), "margin.png");
+
+    let img_no_uri = vec![ResponseBlock::Image(ChatImage::new(
+        SAMPLE_PNG_1X1.to_string(),
+        "image/png".to_string(),
+        None,
+    ))];
+    assert_eq!(derive_response_title(&img_no_uri, 4), "Agent Chart #4");
+
+    assert_eq!(derive_response_title(&[], 5), "Agent Response #5");
+}
+
+#[test]
+fn response_image_display_size_and_save_errors() {
+    let natural = egui::vec2(1200.0, 600.0);
+    // FitWidth scales down to max_width.
+    let fit = image_display_size(natural, 1.0, 600.0, ResponseZoom::FitWidth);
+    assert!((fit.x - 600.0).abs() < 0.01);
+    assert!((fit.y - 300.0).abs() < 0.01);
+    // FitWidth does not upscale past 100%.
+    let no_upscale = image_display_size(natural, 1.0, 2000.0, ResponseZoom::FitWidth);
+    assert_eq!(no_upscale, natural);
+    // ActualSize accounts for HiDPI pixels_per_point.
+    let hidpi = image_display_size(natural, 2.0, 500.0, ResponseZoom::ActualSize);
+    assert_eq!(hidpi, egui::vec2(600.0, 300.0));
+    // Custom zoom clamps to MIN..=MAX.
+    let clamped = image_display_size(natural, 1.0, 500.0, ResponseZoom::Custom(10.0));
+    assert_eq!(clamped, natural * ResponseZoom::MAX);
+
+    let good = ChatImage::new(
+        SAMPLE_PNG_1X1.to_string(),
+        "image/png".to_string(),
+        Some("https://example.com/my-chart.png".to_string()),
+    );
+    assert_eq!(default_image_filename(&good, "Fallback"), "my-chart.png");
+    let no_uri = ChatImage::new(SAMPLE_PNG_1X1.to_string(), "image/jpeg".to_string(), None);
+    assert_eq!(
+        default_image_filename(&no_uri, "Q4 Margin Chart!"),
+        "Q4-Margin-Chart.jpg"
+    );
+
+    let out_path =
+        std::env::temp_dir().join(format!("sqwakvox-response-save-{}.png", std::process::id()));
+    let written = save_image_to_path(&good, &out_path).expect("valid png writes");
+    assert!(written > 0);
+    assert!(out_path.exists());
+    let _ = fs::remove_file(&out_path);
+
+    let bad_b64 = ChatImage::new(
+        "%%%not-base64%%%".to_string(),
+        "image/png".to_string(),
+        None,
+    );
+    assert!(matches!(
+        save_image_to_path(&bad_b64, &out_path),
+        Err(ImageSaveError::Decode(_))
+    ));
+
+    let missing_dir = std::env::temp_dir()
+        .join("sqwakvox-nonexistent-dir-xyz")
+        .join("chart.png");
+    assert!(matches!(
+        save_image_to_path(&good, &missing_dir),
+        Err(ImageSaveError::Io(_))
+    ));
+}
+
+#[test]
+fn response_tab_lifecycle_is_isolated_from_docs_and_acp_sync() {
+    let path = temp_doc("resp-iso.txt", "hello world");
+    let mut app = PresenterApp::new_disconnected(Vec::new());
+    app.load_document(path.clone());
+    drain_doc_events_until(&mut app, |a| a.open_docs.len() == 1);
+    let doc_id = app.active_doc_id.clone().unwrap();
+    app.pending_sync_opens.clear();
+    app.pending_sync_activate = None;
+    app.pending_sync_page = None;
+
+    app.active_turn_doc_id = Some(doc_id.clone());
+    app.turn_chat_start = 0;
+    app.doc_by_id_mut(&doc_id)
+        .unwrap()
+        .chat
+        .push(ChatItem::User("Explain".to_string()));
+    app.doc_by_id_mut(&doc_id)
+        .unwrap()
+        .chat
+        .push(ChatItem::Agent("# Findings\nInitial".to_string()));
+    app.turn_chat_start = 1;
+
+    // Opening twice deduplicates to one tab.
+    let tab_1 = app.open_response_tab_from_active_chat(1).expect("open tab");
+    let tab_1_again = app
+        .open_response_tab_from_active_chat(1)
+        .expect("reopen tab");
+    assert_eq!(tab_1, tab_1_again);
+    assert_eq!(app.response_tabs.len(), 1);
+    assert_eq!(app.active_response_tab, Some(tab_1));
+
+    // ACP document state & sync queues are untouched.
+    assert_eq!(app.active_doc_id.as_ref(), Some(&doc_id));
+    assert!(app.pending_sync_opens.is_empty());
+    assert!(app.pending_sync_activate.is_none());
+    assert!(app.pending_sync_page.is_none());
+    let prompt_ctx = app.build_prompt_context(app.active_doc_id.as_ref(), false);
+    assert_eq!(prompt_ctx.doc_id.as_deref(), Some(doc_id.as_str()));
+
+    // Streaming update refreshes the already-open tab live.
+    app.handle_ui_update(UiUpdate::AgentMessage(" + streamed".to_string()));
+    assert!(matches!(
+        &app.response_tabs[0].blocks[0],
+        ResponseBlock::Text(t) if t.contains("+ streamed")
+    ));
+
+    // Closing source document keeps the response tab open.
+    app.close_document(&doc_id, true);
+    assert_eq!(app.response_tabs.len(), 1);
+    assert_eq!(app.active_response_tab, Some(tab_1));
+
+    // Opening a second tab in global chat and closing it falls back cleanly.
+    app.global_chat
+        .push(ChatItem::Agent("Global note".to_string()));
+    let tab_2 = app.open_response_tab_from_active_chat(0).expect("tab 2");
+    assert_eq!(app.active_response_tab, Some(tab_2));
+    app.close_response_tab(tab_2);
+    assert_eq!(app.active_response_tab, Some(tab_1));
+
+    // clear_all_chats detaches source_key without dropping pinned tabs.
+    app.clear_all_chats();
+    assert_eq!(app.response_tabs.len(), 1);
+    assert!(app.response_tabs[0].source_key.is_none());
+
+    app.close_response_tab(tab_1);
+    assert!(app.active_response_tab.is_none());
+    assert!(app.response_tabs.is_empty());
+
+    let _ = fs::remove_file(path);
 }

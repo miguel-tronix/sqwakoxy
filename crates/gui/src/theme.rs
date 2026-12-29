@@ -582,13 +582,27 @@ pub fn reading_job(
 
 /// Elevated card surface with a subtle vertical gradient and top highlight.
 pub fn card<R>(ui: &mut egui::Ui, p: Palette, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    GradientSurface::elevated(p, 6, Margin::same(6))
-        .show(ui, |ui| {
-            let target_w = (ui.available_width() - 12.0).max(40.0);
-            ui.set_min_width(target_w);
-            add_contents(ui)
-        })
-        .inner
+    card_selectable(ui, p, false, add_contents).inner
+}
+
+/// Elevated card surface that highlights with a softened accent border when
+/// `selected` is true, returning the outer [`egui::InnerResponse`] so callers
+/// can attach context menus or click handlers.
+pub fn card_selectable<R>(
+    ui: &mut egui::Ui,
+    p: Palette,
+    selected: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let mut surface = GradientSurface::elevated(p, 6, Margin::same(6));
+    if selected {
+        surface.stroke = Stroke::new(1.0, p.accent_border);
+    }
+    surface.show(ui, |ui| {
+        let target_w = (ui.available_width() - 12.0).max(40.0);
+        ui.set_min_width(target_w);
+        add_contents(ui)
+    })
 }
 
 /// Render a subtle top 1px inner highlight across a rect for glossy micro-contrast.
@@ -686,6 +700,7 @@ pub enum Icon {
     Chat,
     Key,
     Theme,
+    Response,
 }
 
 /// Compact toolbar button with a crisp 14px vector icon and short label.
@@ -1037,6 +1052,12 @@ pub fn slot_text_button(
     }
 }
 
+/// Paint a small standalone vector icon (e.g. a 12px glyph inside a tab).
+pub fn paint_mini_icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    paint_icon(ui.painter(), rect, icon, color);
+}
+
 fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     let pt = |x: f32, y: f32| {
@@ -1137,6 +1158,18 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Colo
                     stroke,
                 );
             }
+        }
+        Icon::Response => {
+            let page = egui::Rect::from_min_max(pt(0.16, 0.12), pt(0.84, 0.88));
+            painter.rect_stroke(
+                page,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([pt(0.3, 0.34), pt(0.7, 0.34)], stroke);
+            painter.line_segment([pt(0.3, 0.52), pt(0.7, 0.52)], stroke);
+            painter.line_segment([pt(0.3, 0.7), pt(0.56, 0.7)], stroke);
         }
     }
 }

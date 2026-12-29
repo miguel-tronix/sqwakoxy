@@ -55,6 +55,8 @@ impl PresenterApp {
         let p = self.theme.palette();
         let mut switch_to: Option<DocId> = None;
         let mut close_id: Option<DocId> = None;
+        let mut switch_response: Option<ResponseTabId> = None;
+        let mut close_response: Option<ResponseTabId> = None;
         let mut sync_from_agent = false;
 
         egui::Panel::left("left_sidebar")
@@ -137,7 +139,24 @@ impl PresenterApp {
                             doc.search_hits.len(),
                         )
                     });
-                    if let Some((doc_id, page_count, current_page, dpi, hit_count)) =
+                    if self.active_response_tab.is_some() {
+                        theme::control_group(ui, p, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Viewing Agent Response")
+                                        .small()
+                                        .color(p.text_muted),
+                                );
+                                if let Some(doc) = self.active_doc() {
+                                    let back_label = format!("Back to {}", self.tab_label(doc));
+                                    let doc_id = doc.info.doc_id.clone();
+                                    if ui.small_button(back_label).clicked() {
+                                        switch_to = Some(doc_id);
+                                    }
+                                }
+                            });
+                        });
+                    } else if let Some((doc_id, page_count, current_page, dpi, hit_count)) =
                         active_snapshot
                     {
                         // Page + DPI controls share one compact row so the
@@ -261,7 +280,8 @@ impl PresenterApp {
                                     doc.hover_summary(),
                                     doc.current_page,
                                     doc.info.page_count,
-                                    self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
+                                    self.active_response_tab.is_none()
+                                        && self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
                                 )
                             })
                             .collect();
@@ -343,6 +363,104 @@ impl PresenterApp {
                                                 .clicked()
                                         {
                                             close_id = Some(doc_id.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+
+                    if !self.response_tabs.is_empty() {
+                        ui.separator();
+                        theme::section_label(
+                            ui,
+                            p,
+                            &format!("Agent Responses ({})", self.response_tabs.len()),
+                        );
+                        let resp_entries: Vec<ResponseTabItem> = self
+                            .response_tabs
+                            .iter()
+                            .map(|tab| ResponseTabItem {
+                                id: tab.id,
+                                label: tab.tab_label(),
+                                hover: tab.hover_summary(),
+                                is_active: self.active_response_tab == Some(tab.id),
+                            })
+                            .collect();
+                        for entry in resp_entries {
+                            let row_rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                            );
+                            let row_hovered = ui.rect_contains_pointer(row_rect);
+                            ui.horizontal(|ui| {
+                                let mut text = RichText::new(&entry.label);
+                                if entry.is_active {
+                                    text = text.strong().color(p.text_primary);
+                                } else {
+                                    text = text.color(p.text_muted);
+                                }
+                                let close_col = 22.0;
+                                let label_width = (ui.available_width()
+                                    - close_col
+                                    - ui.spacing().item_spacing.x)
+                                    .max(40.0);
+                                let resp = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(label_width, ui.spacing().interact_size.y),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add_sized(
+                                                [label_width, ui.spacing().interact_size.y],
+                                                egui::Button::selectable(entry.is_active, text)
+                                                    .truncate(),
+                                            )
+                                        },
+                                    )
+                                    .inner
+                                    .on_hover_text(&entry.hover);
+                                if entry.is_active {
+                                    let r = resp.rect;
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_max(
+                                            r.left_top(),
+                                            egui::pos2(r.min.x + 3.0, r.max.y),
+                                        ),
+                                        egui::CornerRadius {
+                                            nw: 5,
+                                            sw: 5,
+                                            ne: 0,
+                                            se: 0,
+                                        },
+                                        p.accent,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    switch_response = Some(entry.id);
+                                }
+                                if resp.middle_clicked() {
+                                    close_response = Some(entry.id);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(close_col, ui.spacing().interact_size.y),
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                    |ui| {
+                                        if (row_hovered || entry.is_active)
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .small()
+                                                            .color(p.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Close agent response tab")
+                                                .clicked()
+                                        {
+                                            close_response = Some(entry.id);
                                         }
                                     },
                                 );
@@ -480,6 +598,10 @@ impl PresenterApp {
         }
         if let Some(doc_id) = close_id {
             self.close_document(&doc_id, true);
+        } else if let Some(tab_id) = close_response {
+            self.close_response_tab(tab_id);
+        } else if let Some(tab_id) = switch_response {
+            self.activate_response_tab(tab_id);
         } else if let Some(doc_id) = switch_to {
             self.activate_document(&doc_id, true);
         }
@@ -487,14 +609,12 @@ impl PresenterApp {
 
     pub(super) fn render_center_document(&mut self, ui: &mut egui::Ui) {
         let p = self.theme.palette();
-        let mut switch_to: Option<DocId> = None;
-        let mut close_id: Option<DocId> = None;
-        let mut open_another = false;
+        let mut tab_action: Option<CenterTabAction> = None;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg_base))
             .show(ui, |ui| {
-                if !self.open_docs.is_empty() {
+                if !self.open_docs.is_empty() || !self.response_tabs.is_empty() {
                     let tabs: Vec<(DocId, String, String, u32, u32, bool)> = self
                         .open_docs
                         .iter()
@@ -505,8 +625,19 @@ impl PresenterApp {
                                 doc.hover_summary(),
                                 doc.current_page,
                                 doc.info.page_count,
-                                self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
+                                self.active_response_tab.is_none()
+                                    && self.active_doc_id.as_ref() == Some(&doc.info.doc_id),
                             )
+                        })
+                        .collect();
+                    let resp_tabs: Vec<ResponseTabItem> = self
+                        .response_tabs
+                        .iter()
+                        .map(|tab| ResponseTabItem {
+                            id: tab.id,
+                            label: tab.tab_label(),
+                            hover: tab.hover_summary(),
+                            is_active: self.active_response_tab == Some(tab.id),
                         })
                         .collect();
 
@@ -540,10 +671,16 @@ impl PresenterApp {
                                                         )
                                                         .on_hover_text(hover);
                                                     if tab_resp.clicked() {
-                                                        switch_to = Some(doc_id.clone());
+                                                        tab_action =
+                                                            Some(CenterTabAction::SwitchDoc(
+                                                                doc_id.clone(),
+                                                            ));
                                                     }
                                                     if tab_resp.middle_clicked() {
-                                                        close_id = Some(doc_id.clone());
+                                                        tab_action =
+                                                            Some(CenterTabAction::CloseDoc(
+                                                                doc_id.clone(),
+                                                            ));
                                                     }
                                                     if ui
                                                         .add(
@@ -557,7 +694,72 @@ impl PresenterApp {
                                                         .on_hover_text("Close document")
                                                         .clicked()
                                                     {
-                                                        close_id = Some(doc_id.clone());
+                                                        tab_action =
+                                                            Some(CenterTabAction::CloseDoc(
+                                                                doc_id.clone(),
+                                                            ));
+                                                    }
+                                                });
+                                            });
+                                        }
+                                        if !self.open_docs.is_empty() && !resp_tabs.is_empty() {
+                                            ui.separator();
+                                        }
+                                        for item in resp_tabs {
+                                            theme::tab(ui, p, item.is_active, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let icon_color = if item.is_active {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_muted
+                                                    };
+                                                    theme::paint_mini_icon(
+                                                        ui,
+                                                        theme::Icon::Response,
+                                                        12.0,
+                                                        icon_color,
+                                                    );
+                                                    let title_text = if item.is_active {
+                                                        RichText::new(&item.label)
+                                                            .strong()
+                                                            .color(p.text_primary)
+                                                    } else {
+                                                        RichText::new(&item.label)
+                                                            .color(p.text_muted)
+                                                    };
+                                                    let tab_resp = ui
+                                                        .add(
+                                                            egui::Button::new(title_text)
+                                                                .frame(false),
+                                                        )
+                                                        .on_hover_text(&item.hover);
+                                                    if tab_resp.clicked() {
+                                                        tab_action =
+                                                            Some(CenterTabAction::SwitchResponse(
+                                                                item.id,
+                                                            ));
+                                                    }
+                                                    if tab_resp.middle_clicked() {
+                                                        tab_action = Some(
+                                                            CenterTabAction::CloseResponse(item.id),
+                                                        );
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("×")
+                                                                    .small()
+                                                                    .color(p.text_muted),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text("Close agent response tab")
+                                                        .clicked()
+                                                    {
+                                                        tab_action = Some(
+                                                            CenterTabAction::CloseResponse(item.id),
+                                                        );
                                                     }
                                                 });
                                             });
@@ -567,163 +769,170 @@ impl PresenterApp {
                                             .on_hover_text("Open another document...")
                                             .clicked()
                                         {
-                                            open_another = true;
+                                            tab_action = Some(CenterTabAction::OpenAnother);
                                         }
                                     });
                                 });
                         });
                 }
 
-                let scroll_id = self
-                    .active_doc_id
-                    .as_ref()
-                    .map(|id| format!("doc_viewport_{id}"))
-                    .unwrap_or_else(|| "doc_viewport_empty".to_string());
-                egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
-                    // Gutter around the sheet so the page shadow has room and
-                    // the page reads as a floating surface, not the background.
-                    // 24px of horizontal breathing room keeps the sheet clear of
-                    // the sidebars even when both panels are open.
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin {
-                            left: 24,
-                            right: 24,
-                            top: 12,
-                            bottom: 12,
-                        })
-                        .show(ui, |ui| {
-                            if let Some(doc) = self.active_doc() {
-                                if let Some(texture) = &doc.page_texture {
-                                    let size = page_display_size(
-                                        texture.resolution_vec2(),
-                                        doc.dpi,
-                                        self.pixels_per_point,
-                                    );
-                                    // Center the sheet in the pane when it fits;
-                                    // when zoomed wider than the pane it stays
-                                    // left-anchored and the ScrollArea provides
-                                    // the horizontal scroll to reach the rest.
-                                    let avail_w = ui.available_width();
-                                    let cell_w = avail_w.max(size.x);
-                                    let (cell, _) = ui.allocate_exact_size(
-                                        egui::vec2(cell_w, size.y),
-                                        egui::Sense::hover(),
-                                    );
-                                    let rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            cell.min.x + (cell_w - size.x) * 0.5,
-                                            cell.min.y,
-                                        ),
-                                        size,
-                                    );
-                                    theme::paint_page_shadow(ui, rect, p);
-                                    ui.painter().image(
-                                        texture.id(),
-                                        rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        p.page_tint,
-                                    );
-                                    theme::paint_page_border(ui, rect, p);
-                                    if let Some(highlight) = &doc.highlight_rect {
-                                        let marked = egui::Rect::from_min_size(
+                if let Some(tab_id) = self.active_response_tab {
+                    self.render_agent_response_canvas(ui, tab_id);
+                } else {
+                    let scroll_id = self
+                        .active_doc_id
+                        .as_ref()
+                        .map(|id| format!("doc_viewport_{id}"))
+                        .unwrap_or_else(|| "doc_viewport_empty".to_string());
+                    egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
+                        // Gutter around the sheet so the page shadow has room and
+                        // the page reads as a floating surface, not the background.
+                        // 24px of horizontal breathing room keeps the sheet clear of
+                        // the sidebars even when both panels are open.
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 24,
+                                right: 24,
+                                top: 12,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| {
+                                if let Some(doc) = self.active_doc() {
+                                    if let Some(texture) = &doc.page_texture {
+                                        let size = page_display_size(
+                                            texture.resolution_vec2(),
+                                            doc.dpi,
+                                            self.pixels_per_point,
+                                        );
+                                        // Center the sheet in the pane when it fits;
+                                        // when zoomed wider than the pane it stays
+                                        // left-anchored and the ScrollArea provides
+                                        // the horizontal scroll to reach the rest.
+                                        let avail_w = ui.available_width();
+                                        let cell_w = avail_w.max(size.x);
+                                        let (cell, _) = ui.allocate_exact_size(
+                                            egui::vec2(cell_w, size.y),
+                                            egui::Sense::hover(),
+                                        );
+                                        let rect = egui::Rect::from_min_size(
                                             egui::pos2(
-                                                rect.min.x + highlight.x * rect.width(),
-                                                rect.min.y + highlight.y * rect.height(),
+                                                cell.min.x + (cell_w - size.x) * 0.5,
+                                                cell.min.y,
                                             ),
-                                            egui::vec2(
-                                                highlight.width * rect.width(),
-                                                highlight.height * rect.height(),
-                                            ),
+                                            size,
                                         );
-                                        ui.painter().rect_stroke(
-                                            marked,
-                                            2.0_f32,
-                                            egui::Stroke::new(2.0_f32, p.highlight),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                } else if let Some(render) = &doc.rendered_page {
-                                    render_text_page(ui, &render.text, doc.dpi, p);
-                                } else {
-                                    ui.centered_and_justified(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Rendering {}...",
-                                                doc.info.title
-                                            ))
-                                            .color(p.text_muted),
-                                        );
-                                    });
-                                }
-                            } else {
-                                // Stack the empty state vertically — watermark, headline,
-                                // formats, primary action — so the copy never sits on top
-                                // of the illustration.
-                                let rect = ui.available_rect_before_wrap();
-                                let side =
-                                    (rect.width().min(rect.height()) * 0.45).clamp(120.0, 380.0);
-                                let stack_h = side + 96.0;
-                                let top_pad = ((rect.height() - stack_h) * 0.5).max(8.0);
-                                ui.add_space(top_pad);
-                                ui.vertical_centered(|ui| {
-                                    let (icon_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(side, side),
-                                        egui::Sense::hover(),
-                                    );
-                                    if let Some(bg_tex) = theme::folder_bg_texture(ui.ctx()) {
-                                        // Plan spec: white @7% in Dark, charcoal @6%
-                                        // in Light — a quiet backdrop, not a focal point.
-                                        let tint = p.watermark;
+                                        theme::paint_page_shadow(ui, rect, p);
                                         ui.painter().image(
-                                            bg_tex.id(),
-                                            icon_rect,
+                                            texture.id(),
+                                            rect,
                                             egui::Rect::from_min_max(
                                                 egui::pos2(0.0, 0.0),
                                                 egui::pos2(1.0, 1.0),
                                             ),
-                                            tint,
+                                            p.page_tint,
                                         );
+                                        theme::paint_page_border(ui, rect, p);
+                                        if let Some(highlight) = &doc.highlight_rect {
+                                            let marked = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    rect.min.x + highlight.x * rect.width(),
+                                                    rect.min.y + highlight.y * rect.height(),
+                                                ),
+                                                egui::vec2(
+                                                    highlight.width * rect.width(),
+                                                    highlight.height * rect.height(),
+                                                ),
+                                            );
+                                            ui.painter().rect_stroke(
+                                                marked,
+                                                2.0_f32,
+                                                egui::Stroke::new(2.0_f32, p.highlight),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    } else if let Some(render) = &doc.rendered_page {
+                                        render_text_page(ui, &render.text, doc.dpi, p);
+                                    } else {
+                                        ui.centered_and_justified(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Rendering {}...",
+                                                    doc.info.title
+                                                ))
+                                                .color(p.text_muted),
+                                            );
+                                        });
                                     }
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("Open a document to begin")
-                                            .size(15.0)
-                                            .color(p.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new("PDF, EPUB, HTML, Markdown, or plain text")
+                                } else {
+                                    // Stack the empty state vertically — watermark, headline,
+                                    // formats, primary action — so the copy never sits on top
+                                    // of the illustration.
+                                    let rect = ui.available_rect_before_wrap();
+                                    let side = (rect.width().min(rect.height()) * 0.45)
+                                        .clamp(120.0, 380.0);
+                                    let stack_h = side + 96.0;
+                                    let top_pad = ((rect.height() - stack_h) * 0.5).max(8.0);
+                                    ui.add_space(top_pad);
+                                    ui.vertical_centered(|ui| {
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(side, side),
+                                            egui::Sense::hover(),
+                                        );
+                                        if let Some(bg_tex) = theme::folder_bg_texture(ui.ctx()) {
+                                            // Plan spec: white @7% in Dark, charcoal @6%
+                                            // in Light — a quiet backdrop, not a focal point.
+                                            let tint = p.watermark;
+                                            ui.painter().image(
+                                                bg_tex.id(),
+                                                icon_rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                tint,
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Open a document to begin")
+                                                .size(15.0)
+                                                .color(p.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "PDF, EPUB, HTML, Markdown, or plain text",
+                                            )
                                             .small()
                                             .color(p.text_muted),
-                                    );
-                                    ui.add_space(12.0);
-                                    if ui
-                                        .add_sized(
-                                            [150.0, 32.0],
-                                            egui::Button::new(
-                                                RichText::new("Open File…").color(p.accent),
+                                        );
+                                        ui.add_space(12.0);
+                                        if ui
+                                            .add_sized(
+                                                [150.0, 32.0],
+                                                egui::Button::new(
+                                                    RichText::new("Open File…").color(p.accent),
+                                                )
+                                                .fill(p.accent_tint),
                                             )
-                                            .fill(p.accent_tint),
-                                        )
-                                        .clicked()
-                                    {
-                                        open_another = true;
-                                    }
-                                });
-                            }
-                        });
-                });
+                                            .clicked()
+                                        {
+                                            tab_action = Some(CenterTabAction::OpenAnother);
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                }
             });
 
-        if open_another {
-            self.open_file_dialog();
-        }
-        if let Some(doc_id) = close_id {
-            self.close_document(&doc_id, true);
-        } else if let Some(doc_id) = switch_to {
-            self.activate_document(&doc_id, true);
+        if let Some(action) = tab_action {
+            match action {
+                CenterTabAction::SwitchDoc(doc_id) => self.activate_document(&doc_id, true),
+                CenterTabAction::CloseDoc(doc_id) => self.close_document(&doc_id, true),
+                CenterTabAction::SwitchResponse(tab_id) => self.activate_response_tab(tab_id),
+                CenterTabAction::CloseResponse(tab_id) => self.close_response_tab(tab_id),
+                CenterTabAction::OpenAnother => self.open_file_dialog(),
+            }
         }
     }
 }

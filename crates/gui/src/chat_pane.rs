@@ -11,14 +11,106 @@ use crate::theme::{self, TOOLBAR_HEIGHT, ThemeMode};
 
 use super::*;
 
+fn render_chat_image(ui: &mut egui::Ui, image: &ChatImage) -> Option<egui::Response> {
+    let Some(texture) = chat_image_texture(ui.ctx(), image) else {
+        ui.label(RichText::new(format!("[image: {}]", image.mime_type)).weak());
+        return None;
+    };
+    let natural = texture.resolution_vec2();
+    let max_width = ui.available_width().max(1.0);
+    let scale = if natural.x > max_width {
+        max_width / natural.x
+    } else {
+        1.0
+    };
+    let size = natural * scale;
+    let resp = ui
+        .add(
+            egui::Image::new(egui::load::SizedTexture::new(texture.id(), size))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Click to open in document panel");
+    if let Some(uri) = &image.uri {
+        ui.hyperlink_to("source", uri);
+    }
+    Some(resp)
+}
+
+fn render_agent_card_header(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    is_image: bool,
+    is_open: bool,
+) -> (egui::Response, bool) {
+    let mut open_clicked = false;
+    let row = ui.horizontal_wrapped(|ui| {
+        theme::inline_label(ui, p, "Agent");
+        if is_image {
+            theme::render_badge(ui, p, "CHART");
+        }
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                let (caption, color, tooltip) = if is_open {
+                    ("In Tab ↗", p.accent, "Switch to open Agent Response tab")
+                } else {
+                    (
+                        "Open in Tab ↗",
+                        p.text_muted,
+                        "Open agent response in document panel",
+                    )
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(caption).small().color(color)).frame(false),
+                    )
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
+                    open_clicked = true;
+                }
+            },
+        );
+    });
+    let header_resp = row.response.interact(egui::Sense::click());
+    (header_resp, open_clicked)
+}
+
+pub(super) fn chat_image_texture(
+    ctx: &egui::Context,
+    image: &ChatImage,
+) -> Option<egui::TextureHandle> {
+    let cache_id = egui::Id::NULL.with(("sqwakvox-chat-image", image.id));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(cache_id)) {
+        return cached;
+    }
+    let handle = (|| {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image.data.as_ref())
+            .ok()?;
+        let decoded = image::load_from_memory(&bytes).ok()?;
+        let rgba = decoded.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        Some(ctx.load_texture(
+            format!("sqwakvox-chat-image-{}", image.id),
+            color_image,
+            egui::TextureOptions::LINEAR,
+        ))
+    })();
+    ctx.data_mut(|data| data.insert_temp(cache_id, handle.clone()));
+    handle
+}
+
 impl PresenterApp {
     pub(super) fn render_right_chat_pane(&mut self, ui: &mut egui::Ui) {
         let p = self.theme.palette();
         let dark_mode = self.theme.is_dark();
-        let active_doc_label = self
-            .active_doc()
-            .map(|doc| self.tab_label(doc))
-            .unwrap_or_else(|| "General (no document)".to_string());
+        let active_doc_label = self.active_doc_label();
+        let active_doc_id = self.active_doc_id.clone();
+        let mut response_action: Option<ChatResponseAction> = None;
         let active_turn_other_doc = if self.turn_active {
             match (&self.active_turn_doc_id, &self.active_doc_id) {
                 (Some(turn_id), active_id) if active_id.as_ref() != Some(turn_id) => {
@@ -566,9 +658,159 @@ impl PresenterApp {
                                             });
                                         }
                                         ChatItem::Agent(text) => {
-                                            theme::card(ui, p, |ui| {
-                                                theme::inline_label(ui, p, "Agent");
-                                                render_chat_text(ui, text, false, dark_mode);
+                                            let group = ResponseGroup::build(
+                                                &chat_items,
+                                                idx,
+                                                active_doc_id.clone(),
+                                            );
+                                            let source_key = group.as_ref().map(|g| &g.source_key);
+                                            let is_open = source_key.is_some_and(|key| {
+                                                self.tab_id_for_source_key(key).is_some()
+                                            });
+                                            let is_selected = source_key.is_some_and(|key| {
+                                                self.selected_chat_response.as_ref() == Some(key)
+                                            });
+                                            let combined_text = group.as_ref().map(|g| {
+                                                g.blocks
+                                                    .iter()
+                                                    .filter_map(|b| match b {
+                                                        ResponseBlock::Text(t)
+                                                            if !t.trim().is_empty() =>
+                                                        {
+                                                            Some(t.as_str())
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n\n")
+                                            });
+                                            let card_resp =
+                                                theme::card_selectable(ui, p, is_selected, |ui| {
+                                                    let (header_resp, open_clicked) =
+                                                        render_agent_card_header(
+                                                            ui, p, false, is_open,
+                                                        );
+                                                    if open_clicked || header_resp.double_clicked()
+                                                    {
+                                                        response_action = Some(
+                                                            ChatResponseAction::OpenFullTurn {
+                                                                item_idx: idx,
+                                                            },
+                                                        );
+                                                    } else if header_resp.clicked()
+                                                        && let Some(key) = source_key.cloned()
+                                                    {
+                                                        response_action =
+                                                            Some(ChatResponseAction::Select(key));
+                                                    }
+                                                    render_chat_text(ui, text, false, dark_mode);
+                                                });
+                                            card_resp.response.context_menu(|ui| {
+                                                if ui.button("Open Response in Tab").clicked() {
+                                                    response_action =
+                                                        Some(ChatResponseAction::OpenFullTurn {
+                                                            item_idx: idx,
+                                                        });
+                                                    ui.close();
+                                                }
+                                                if let Some(copy_text) = &combined_text
+                                                    && !copy_text.is_empty()
+                                                    && ui.button("Copy Response Text").clicked()
+                                                {
+                                                    response_action =
+                                                        Some(ChatResponseAction::CopyText(
+                                                            copy_text.clone(),
+                                                        ));
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+                                        ChatItem::Image(image) => {
+                                            let group = ResponseGroup::build(
+                                                &chat_items,
+                                                idx,
+                                                active_doc_id.clone(),
+                                            );
+                                            let source_key = group.as_ref().map(|g| &g.source_key);
+                                            let turn_has_multiple =
+                                                group.as_ref().is_some_and(|g| g.blocks.len() > 1);
+                                            let is_open = source_key.is_some_and(|key| {
+                                                self.tab_id_for_source_key(key).is_some()
+                                            });
+                                            let is_selected = source_key.is_some_and(|key| {
+                                                self.selected_chat_response.as_ref() == Some(key)
+                                            });
+                                            let combined_text = group.as_ref().map(|g| {
+                                                g.blocks
+                                                    .iter()
+                                                    .filter_map(|b| match b {
+                                                        ResponseBlock::Text(t)
+                                                            if !t.trim().is_empty() =>
+                                                        {
+                                                            Some(t.as_str())
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n\n")
+                                            });
+                                            let card_resp =
+                                                theme::card_selectable(ui, p, is_selected, |ui| {
+                                                    let (header_resp, open_clicked) =
+                                                        render_agent_card_header(
+                                                            ui, p, true, is_open,
+                                                        );
+                                                    if open_clicked || header_resp.double_clicked()
+                                                    {
+                                                        response_action = Some(
+                                                            ChatResponseAction::OpenFullTurn {
+                                                                item_idx: idx,
+                                                            },
+                                                        );
+                                                    } else if header_resp.clicked()
+                                                        && let Some(key) = source_key.cloned()
+                                                    {
+                                                        response_action =
+                                                            Some(ChatResponseAction::Select(key));
+                                                    }
+                                                    if let Some(img_resp) =
+                                                        render_chat_image(ui, image)
+                                                        && img_resp.clicked()
+                                                    {
+                                                        response_action = Some(
+                                                            ChatResponseAction::OpenFullTurn {
+                                                                item_idx: idx,
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                            card_resp.response.context_menu(|ui| {
+                                                if ui.button("Open Response in Tab").clicked() {
+                                                    response_action =
+                                                        Some(ChatResponseAction::OpenFullTurn {
+                                                            item_idx: idx,
+                                                        });
+                                                    ui.close();
+                                                }
+                                                if turn_has_multiple
+                                                    && ui.button("Open Image Only in Tab").clicked()
+                                                {
+                                                    response_action =
+                                                        Some(ChatResponseAction::OpenSingleImage {
+                                                            item_idx: idx,
+                                                        });
+                                                    ui.close();
+                                                }
+                                                if let Some(copy_text) = &combined_text
+                                                    && !copy_text.is_empty()
+                                                    && ui.button("Copy Response Text").clicked()
+                                                {
+                                                    response_action =
+                                                        Some(ChatResponseAction::CopyText(
+                                                            copy_text.clone(),
+                                                        ));
+                                                    ui.close();
+                                                }
                                             });
                                         }
                                         ChatItem::Thought(text) => {
@@ -668,6 +910,27 @@ impl PresenterApp {
         }
         #[cfg(not(test))]
         let _ = panel_resp;
+
+        if let Some(action) = response_action {
+            match action {
+                ChatResponseAction::Select(key) => {
+                    if self.selected_chat_response.as_ref() == Some(&key) {
+                        self.selected_chat_response = None;
+                    } else {
+                        self.selected_chat_response = Some(key);
+                    }
+                }
+                ChatResponseAction::OpenFullTurn { item_idx } => {
+                    self.open_response_tab_from_active_chat(item_idx);
+                }
+                ChatResponseAction::OpenSingleImage { item_idx } => {
+                    self.open_single_image_tab_from_active_chat(item_idx);
+                }
+                ChatResponseAction::CopyText(text) => {
+                    ui.ctx().copy_text(text);
+                }
+            }
+        }
     }
 
     pub(super) fn render_key_modal(&mut self, ctx: &egui::Context) {
