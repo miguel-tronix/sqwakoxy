@@ -169,7 +169,7 @@ pub(crate) fn render_local_html_to_pdf(html_path: &Path, pdf_path: &Path) -> Opt
     render_targets_to_pdf(&targets, pdf_path, scratch_dir)
 }
 
-fn file_url(path: &Path) -> String {
+pub(crate) fn file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let encoded = raw
         .replace('%', "%25")
@@ -332,7 +332,7 @@ fn browser_args(pdf: &Path, profile: &Path, target: &str, no_sandbox: bool) -> V
 /// Run a command, wrapped in `timeout(1)` when it is available.
 ///
 /// Returns `(success, stderr)`.
-fn run(program: &Path, args: &[OsString], limit: Duration) -> (bool, String) {
+pub(crate) fn run(program: &Path, args: &[OsString], limit: Duration) -> (bool, String) {
     let path = std::env::var("PATH").unwrap_or_default();
     let mut command = match find_in_path("timeout", &path) {
         Some(timeout) => {
@@ -372,7 +372,7 @@ fn find_browser() -> Option<PathBuf> {
 }
 
 /// Locate `name` inside a `PATH` value (kept pure for tests).
-fn find_in_path(name: &str, path_value: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str, path_value: &str) -> Option<PathBuf> {
     std::env::split_paths(OsStr::new(path_value))
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())

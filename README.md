@@ -36,6 +36,10 @@ page, domain, model, and provider key are all visible in the top bar.*
   with outline navigation and page/zoom controls. Text-backed documents (plain text,
   Markdown, HTML, EPUB) are drawn with headings, re-flowed paragraphs, lists and
   horizontal rules in a proportional font, and the text stays selectable for copying.
+  CSV files render as aligned table pages with a repeated header row and whole rows
+  per page, and Word, Excel, and PowerPoint documents (`.docx`, `.xlsx`, `.pptx`)
+  open as rendered PDFs through LibreOffice — falling back to extracted text when it
+  is not installed.
 - **Agent document control** — the connected agent drives the presenter through the
   `_doc/*` extension methods advertised at handshake: load and close documents, jump
   to a page, render one page as an image (or return its text), pull text for a page
@@ -71,6 +75,10 @@ page, domain, model, and provider key are all visible in the top bar.*
   (`chromium`, `google-chrome`, …) plus Poppler (`pdfinfo`, `pdftocairo`,
   `pdftotext`) to turn the render into pages. Without a browser the page is
   still opened, as plain text.
+- For `.docx`, `.xlsx`, and `.pptx`: LibreOffice (`soffice`) converts them into
+  rendered PDFs, cached under `~/.cache/sqwakvox/office/`. Without LibreOffice
+  these files still open, as extracted text with headings, tables, and slide
+  titles preserved.
 
 ## Workspace layout
 

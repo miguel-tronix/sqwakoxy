@@ -13,7 +13,10 @@
 //! PDF rendering and text extraction are delegated to the Poppler command line
 //! tools (`pdfinfo`, `pdftocairo`/`pdftoppm`, `pdftotext`) which are commonly
 //! installed on XFCE desktops. Plain text, Markdown, HTML, and EPUB files are
-//! handled natively and paginated by the engine.
+//! handled natively and paginated by the engine. CSV and spreadsheet data is
+//! laid out as aligned table pages, and Word/PowerPoint/Excel documents are
+//! converted to PDF with LibreOffice when it is installed — with a native
+//! text fallback so they still open without it.
 //!
 //! `http://` and `https://` URLs are documents too: [`DocumentEngine::load_url`]
 //! fetches the page, renders it with a headless browser, and keeps the source
@@ -26,9 +29,13 @@ use std::path::{Path, PathBuf};
 use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 
+mod cache;
 mod epub_render;
 mod loaders;
+mod office_render;
+mod office_text;
 mod service;
+mod table;
 pub mod web;
 
 use loaders::{
@@ -202,6 +209,54 @@ pub(crate) enum DocKind {
     Text,
     Html,
     Epub,
+    /// Word/PowerPoint/Excel: converted to [`DocKind::Pdf`] when LibreOffice
+    /// is available, otherwise extracted to [`DocKind::Text`]. Never stored
+    /// on a loaded document — only used while loading one.
+    Office,
+}
+
+/// What every kind's loader hands [`DocumentEngine::load_file`]: how to
+/// render it, which file to render, the title, the page count, the outline,
+/// and the text pages (empty for kinds drawn from a file instead).
+type LoadParts = (DocKind, PathBuf, String, u32, Vec<OutlineItem>, Vec<String>);
+
+/// Load a Word/PowerPoint/Excel document: render it as a PDF with LibreOffice
+/// when that works, otherwise extract its text natively so the file still
+/// opens. Returns the same parts [`DocumentEngine::load_file`] builds for the
+/// other kinds.
+fn office_load(path: &Path, extension: &str) -> DocResult<LoadParts> {
+    let native = || {
+        office_text::extract(extension, path).map(|text| {
+            let page_count = text.pages.len().max(1) as u32;
+            (
+                DocKind::Text,
+                path.to_path_buf(),
+                text.title,
+                page_count,
+                text.outline,
+                text.pages,
+            )
+        })
+    };
+
+    match office_render::render_office_to_pdf(path, extension) {
+        Ok(Some(rendered)) => Ok((
+            DocKind::Pdf,
+            rendered.pdf_path,
+            rendered.title.unwrap_or_else(|| file_stem_title(path)),
+            rendered.page_count,
+            rendered.outline,
+            Vec::new(),
+        )),
+        Ok(None) => native().map_err(|error| {
+            DocError::Message(format!(
+                "{error}; install LibreOffice (`soffice`) to render .{extension} documents"
+            ))
+        }),
+        Err(error) => {
+            native().map_err(|native_error| DocError::Message(format!("{native_error}; {error}")))
+        }
+    }
 }
 
 /// In-process document engine.
@@ -300,6 +355,7 @@ impl DocumentEngine {
             "pdf" => DocKind::Pdf,
             "epub" => DocKind::Epub,
             "html" | "htm" | "xhtml" => DocKind::Html,
+            "docx" | "xlsx" | "pptx" => DocKind::Office,
             "txt" | "md" | "markdown" | "text" | "log" | "rst" | "toml" | "json" | "yaml"
             | "yml" | "csv" => DocKind::Text,
             other => {
@@ -334,8 +390,18 @@ impl DocumentEngine {
             }
             DocKind::Text => {
                 let body = read_text(&canonical)?;
-                let (text_pages, outline) = paginate_text(&body);
-                let title = text_title(&body).unwrap_or_else(|| file_stem_title(&canonical));
+                // CSV reads as one aligned table instead of raw lines, so a
+                // row is never split across pages and columns stay lined up.
+                let (text_pages, outline) = if extension == "csv" {
+                    table::paginate_delimited(&body)
+                } else {
+                    paginate_text(&body)
+                };
+                let title = if extension == "csv" {
+                    file_stem_title(&canonical)
+                } else {
+                    text_title(&body).unwrap_or_else(|| file_stem_title(&canonical))
+                };
                 let page_count = text_pages.len().max(1) as u32;
                 (
                     kind,
@@ -346,6 +412,7 @@ impl DocumentEngine {
                     text_pages,
                 )
             }
+            DocKind::Office => office_load(&canonical, &extension)?,
             DocKind::Html => {
                 let (title, page_count, outline, text_pages) = load_html(&canonical)?;
                 (
@@ -393,6 +460,10 @@ impl DocumentEngine {
             "epub" => "application/epub+zip",
             "html" | "htm" | "xhtml" => "text/html",
             "md" | "markdown" => "text/markdown",
+            "csv" => "text/csv",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             _ if kind == DocKind::Pdf => "application/pdf",
             _ => "text/plain",
         }
@@ -486,7 +557,7 @@ impl DocumentEngine {
                     text,
                 }
             }
-            DocKind::Text | DocKind::Html | DocKind::Epub => PageRender {
+            DocKind::Text | DocKind::Html | DocKind::Epub | DocKind::Office => PageRender {
                 doc_id: doc_id.clone(),
                 page,
                 width: 0,
@@ -628,12 +699,137 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    /// Per-process fixture directory, so a file keeps a clean stem
+    /// (`quarterly.csv`, not `sqwakvox-doc-test-1234-quarterly.csv`).
+    fn fixture_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sqwakvox-doc-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn temp_text(name: &str, body: &str) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("sqwakvox-doc-test-{}-{name}", std::process::id()));
+        let path = fixture_dir().join(name);
         let mut file = fs::File::create(&path).unwrap();
         file.write_all(body.as_bytes()).unwrap();
         path
+    }
+
+    /// A valid one-heading `.docx`, loadable both by the native extractor and
+    /// by LibreOffice.
+    fn temp_docx(name: &str) -> PathBuf {
+        let path = fixture_dir().join(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = || {
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+        };
+
+        zip.start_file("[Content_Types].xml", options()).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+</Types>"#,
+        )
+        .unwrap();
+
+        zip.start_file("_rels/.rels", options()).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+
+        zip.start_file("docProps/core.xml", options()).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Quarterly Report</dc:title></cp:coreProperties>"#,
+        )
+        .unwrap();
+
+        zip.start_file("word/document.xml", options()).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Overview</w:t></w:r></w:p>
+<w:p><w:r><w:t>Revenue grew &amp; margins held.</w:t></w:r></w:p>
+</w:body></w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn loads_csv_as_aligned_table_pages() {
+        let mut body = String::from("region,units,revenue\n");
+        for index in 1..=5 {
+            body.push_str(&format!("North,{index},{}.00\n", index * 10));
+        }
+        let path = temp_text("quarterly.csv", &body);
+        let mut engine = DocumentEngine::new();
+        let info = engine.load(&path).unwrap();
+
+        assert_eq!(info.title, "quarterly");
+        assert_eq!(info.mime_type, "text/csv");
+        assert_eq!(info.page_count, 1);
+
+        let page = engine
+            .view_page(&info.doc_id, 1, 96, PageFormat::Png)
+            .unwrap();
+        // A box-drawing table: repeating header, rule, and lined-up columns.
+        assert!(
+            page.text.contains("│ region │ units │ revenue │"),
+            "{}",
+            page.text
+        );
+        assert!(page.text.contains('├'), "{}", page.text);
+        assert!(
+            page.text.contains("│ North  │     1 │   10.00 │"),
+            "{}",
+            page.text
+        );
+
+        engine.close(&info.doc_id).unwrap();
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn loads_word_documents_with_or_without_libreoffice() {
+        let path = temp_docx("brief.docx");
+        let mut engine = DocumentEngine::new();
+        let info = engine.load(&path).unwrap();
+
+        assert_eq!(
+            info.mime_type,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(info.title, "Quarterly Report");
+        assert!(info.page_count >= 1);
+        assert!(
+            info.outline.iter().any(|item| item.title == "Overview"),
+            "the heading should be in the outline: {:?}",
+            info.outline
+        );
+
+        // The body text reaches the agent either way: rendered through
+        // LibreOffice, or extracted natively when it is missing.
+        let text = engine.get_text(&info.doc_id, 1, info.page_count).unwrap();
+        assert!(
+            text.iter()
+                .any(|page| page.text.contains("Revenue grew & margins held.")),
+            "the paragraph should be readable: {text:?}"
+        );
+
+        engine.close(&info.doc_id).unwrap();
+        let _ = fs::remove_file(path);
     }
 
     #[test]

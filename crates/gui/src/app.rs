@@ -690,7 +690,7 @@ impl PresenterApp {
                 "Documents",
                 &[
                     "pdf", "epub", "html", "htm", "xhtml", "md", "markdown", "txt", "rst", "json",
-                    "toml", "yaml",
+                    "toml", "yaml", "csv", "docx", "xlsx", "pptx",
                 ],
             )
             .pick_files()

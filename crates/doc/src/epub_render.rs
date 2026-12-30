@@ -10,7 +10,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
 
 use epub::doc::{EpubDoc, NavPoint};
 
@@ -105,40 +104,9 @@ pub(crate) fn render_epub_to_pdf(
     })
 }
 
+/// `~/.cache/sqwakvox/epub/<hash>` for this book.
 fn epub_cache_dir(epub_path: &Path) -> Option<PathBuf> {
-    let meta = fs::metadata(epub_path).ok()?;
-    let len = meta.len();
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in epub_path.to_string_lossy().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for byte in len.to_le_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for byte in mtime_nanos.to_le_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base
-        .join("sqwakvox")
-        .join("epub")
-        .join(format!("{hash:016x}"));
-    fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    crate::cache::hashed_dir(epub_path, "epub")
 }
 
 fn sanitize_rel_path(rel: &Path) -> Option<PathBuf> {
@@ -464,7 +432,7 @@ fn collect_nav_outline(
     }
 }
 
-fn extract_all_pdf_pages_text(pdf_path: &Path) -> Vec<String> {
+pub(crate) fn extract_all_pdf_pages_text(pdf_path: &Path) -> Vec<String> {
     let Ok(output) = Command::new("pdftotext")
         .arg("-layout")
         .arg(pdf_path)
