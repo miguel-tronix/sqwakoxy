@@ -900,7 +900,7 @@ impl PresenterApp {
                                         );
                                         ui.label(
                                             RichText::new(
-                                                "PDF, EPUB, HTML, Markdown, or plain text",
+                                                "PDF, EPUB, HTML, Markdown, text, CSV, Word, Excel, or PowerPoint",
                                             )
                                             .small()
                                             .color(p.text_muted),
