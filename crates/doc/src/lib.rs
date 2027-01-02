@@ -239,6 +239,12 @@ fn office_load(path: &Path, extension: &str) -> DocResult<LoadParts> {
         })
     };
 
+    // Spreadsheets render directly via the native text/grid path rather than
+    // LibreOffice PDF conversion, so all columns stay on one scrollable sheet.
+    if extension.eq_ignore_ascii_case("xlsx") {
+        return native();
+    }
+
     match office_render::render_office_to_pdf(path, extension) {
         Ok(Some(rendered)) => Ok((
             DocKind::Pdf,

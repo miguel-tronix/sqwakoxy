@@ -43,6 +43,23 @@ pub(super) const UI_ZOOM_FACTOR: f32 = 1.0;
 ///
 /// Mirrors the `36..=300` clamp inside `DocService::view_page` so callers can
 /// recover the DPI that was actually used.
+/// Column alignment for a parsed table block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Structured table extracted from Markdown pipe tables or `html2text`
+/// box-drawing tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedTable {
+    pub(super) headers: Option<Vec<String>>,
+    pub(super) rows: Vec<Vec<String>>,
+    pub(super) alignments: Vec<TableAlign>,
+}
+
 /// One structural block of an extracted text page.
 pub(super) enum TextBlock {
     /// `#`-style heading; `level` is the number of `#` characters (1..=6).
@@ -51,10 +68,236 @@ pub(super) enum TextBlock {
     Paragraph(String),
     /// List items, kept with their original markers (`-`, `1.`, …).
     List(Vec<String>),
-    /// Preformatted lines (tables, code, ASCII layout): keep every break.
+    /// Structured table rendered as a grid.
+    Table(ParsedTable),
+    /// Preformatted lines (code, ASCII layout, unparsed tables): keep every break.
     Lines(Vec<String>),
     /// A horizontal rule (`---`, `***`, `___`).
     Rule,
+}
+
+/// True when `text` parses as a spreadsheet/CSV table-only page.
+pub(super) fn is_table_only_text(text: &str) -> bool {
+    let blocks = split_text_blocks(text);
+    is_table_only_page(&blocks)
+}
+
+/// Render a spreadsheet/CSV page with a sticky, resizable header row and
+/// independently scrollable body.
+pub(super) fn render_sticky_table_page(
+    ui: &mut egui::Ui,
+    doc_id: &str,
+    text: &str,
+    dpi: u32,
+    p: Palette,
+) {
+    let scale = (dpi.clamp(60, 240) as f32) / 120.0;
+    let body_size = 15.0 * scale;
+    let body_line = body_size * 1.55;
+    let blocks = split_text_blocks(text);
+
+    for (block_idx, block) in blocks.into_iter().enumerate() {
+        let TextBlock::Table(table) = block else {
+            continue;
+        };
+        let col_count = table
+            .headers
+            .as_ref()
+            .map_or(0, Vec::len)
+            .max(table.rows.iter().map(Vec::len).max().unwrap_or(0));
+        if col_count == 0 {
+            continue;
+        }
+
+        let widths_id = ui.make_persistent_id(("table_col_widths", doc_id, block_idx, col_count));
+        let mut col_widths: Vec<f32> = ui.data_mut(|d| {
+            d.get_temp::<Vec<f32>>(widths_id)
+                .filter(|w| w.len() == col_count)
+                .unwrap_or_else(|| default_col_widths(&table, col_count, body_size, scale))
+        });
+
+        let handle_w = 6.0 * scale;
+        let cell_pad_h = 8.0 * scale;
+        let cell_pad_v = 6.0 * scale;
+        let header_font = theme::label_font(body_size);
+        let body_font = egui::FontId::proportional(body_size);
+
+        egui::Frame::new()
+            .fill(p.bg_recessed)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt(("sticky_table_h", doc_id, block_idx))
+                    .show(ui, |ui| {
+                        let total_w: f32 = col_widths.iter().sum::<f32>()
+                            + (col_count as f32) * (cell_pad_h * 2.0 + handle_w);
+                        ui.set_min_width(total_w);
+
+                        if let Some(headers) = &table.headers {
+                            egui::Frame::new()
+                                .fill(p.bg_elevated)
+                                .stroke(egui::Stroke::new(1.0, p.border_focus))
+                                .inner_margin(egui::Margin::symmetric(0, cell_pad_v.round() as i8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        for (col_idx, cell) in headers.iter().enumerate() {
+                                            let align = table
+                                                .alignments
+                                                .get(col_idx)
+                                                .copied()
+                                                .unwrap_or(TableAlign::Left);
+                                            let col_w = col_widths[col_idx];
+                                            ui.add_space(cell_pad_h);
+                                            render_fixed_width_cell(
+                                                ui,
+                                                col_w,
+                                                body_line,
+                                                align,
+                                                cell,
+                                                header_font.clone(),
+                                                p.text_primary,
+                                            );
+                                            ui.add_space(cell_pad_h);
+
+                                            let (handle_rect, handle_resp) = ui.allocate_exact_size(
+                                                egui::vec2(handle_w, body_line),
+                                                egui::Sense::drag(),
+                                            );
+                                            if handle_resp.hovered() || handle_resp.dragged() {
+                                                ui.ctx().set_cursor_icon(
+                                                    egui::CursorIcon::ResizeHorizontal,
+                                                );
+                                            }
+                                            if handle_resp.dragged() {
+                                                col_widths[col_idx] = (col_widths[col_idx]
+                                                    + handle_resp.drag_delta().x)
+                                                    .max(48.0 * scale);
+                                            }
+                                            let line_x = handle_rect.center().x;
+                                            let line_color =
+                                                if handle_resp.hovered() || handle_resp.dragged() {
+                                                    p.accent
+                                                } else {
+                                                    p.border_subtle
+                                                };
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(line_x, handle_rect.min.y),
+                                                    egui::pos2(line_x, handle_rect.max.y),
+                                                ],
+                                                egui::Stroke::new(1.0, line_color),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+
+                        egui::ScrollArea::vertical()
+                            .id_salt(("sticky_table_v", doc_id, block_idx))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (row_idx, row) in table.rows.iter().enumerate() {
+                                    let row_bg = if row_idx % 2 == 1 {
+                                        p.bg_page
+                                    } else {
+                                        p.bg_recessed
+                                    };
+                                    egui::Frame::new()
+                                        .fill(row_bg)
+                                        .inner_margin(egui::Margin::symmetric(
+                                            0,
+                                            cell_pad_v.round() as i8,
+                                        ))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(total_w);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                for (col_idx, cell) in row.iter().enumerate() {
+                                                    let align = table
+                                                        .alignments
+                                                        .get(col_idx)
+                                                        .copied()
+                                                        .unwrap_or(TableAlign::Left);
+                                                    let col_w = col_widths[col_idx];
+                                                    ui.add_space(cell_pad_h);
+                                                    render_fixed_width_cell(
+                                                        ui,
+                                                        col_w,
+                                                        body_line,
+                                                        align,
+                                                        cell,
+                                                        body_font.clone(),
+                                                        p.text_primary,
+                                                    );
+                                                    ui.add_space(cell_pad_h + handle_w);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                    });
+            });
+
+        ui.data_mut(|d| d.insert_temp(widths_id, col_widths));
+    }
+}
+
+fn default_col_widths(
+    table: &ParsedTable,
+    col_count: usize,
+    body_size: f32,
+    scale: f32,
+) -> Vec<f32> {
+    let char_w = body_size * 0.58;
+    let min_w = 72.0 * scale;
+    let max_w = 340.0 * scale;
+    let mut widths = vec![min_w; col_count];
+    if let Some(headers) = &table.headers {
+        for (i, cell) in headers.iter().enumerate().take(col_count) {
+            let w = (cell.chars().count() as f32 * char_w + 16.0 * scale).clamp(min_w, max_w);
+            widths[i] = widths[i].max(w);
+        }
+    }
+    for row in &table.rows {
+        for (i, cell) in row.iter().enumerate().take(col_count) {
+            let w = (cell.chars().count() as f32 * char_w + 12.0 * scale).clamp(min_w, max_w);
+            widths[i] = widths[i].max(w);
+        }
+    }
+    widths
+}
+
+fn cell_layout(align: TableAlign) -> egui::Layout {
+    match align {
+        TableAlign::Left => egui::Layout::top_down(egui::Align::Min),
+        TableAlign::Center => egui::Layout::top_down(egui::Align::Center),
+        TableAlign::Right => egui::Layout::top_down(egui::Align::Max),
+    }
+}
+
+fn render_fixed_width_cell(
+    ui: &mut egui::Ui,
+    col_w: f32,
+    height: f32,
+    align: TableAlign,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+) {
+    let (cell_rect, _) = ui.allocate_exact_size(egui::vec2(col_w, height), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(cell_rect)
+            .layout(cell_layout(align)),
+    );
+    child.set_clip_rect(cell_rect.intersect(child.clip_rect()));
+    child.add(
+        egui::Label::new(theme::reading_job(text, font, color, height))
+            .selectable(true)
+            .truncate(),
+    );
 }
 
 /// Render extracted document text (plain text, Markdown, HTML and EPUB pages)
@@ -72,6 +315,17 @@ pub(super) fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32, p: Palet
     let body_line = body_size * 1.65;
     let mono_size = 13.0 * scale;
     let mono_line = mono_size * 1.55;
+    let blocks = split_text_blocks(text);
+    if is_table_only_page(&blocks) {
+        for (block_idx, block) in blocks.into_iter().enumerate() {
+            if let TextBlock::Table(table) = block {
+                render_table_block(ui, block_idx, &table, body_size, body_line, scale, p);
+                ui.add_space(10.0 * scale);
+            }
+        }
+        return;
+    }
+
     let page_width = (660.0 * scale).min(ui.available_width()).max(200.0);
     let side_pad = ((ui.available_width() - page_width) * 0.5).max(0.0);
 
@@ -89,7 +343,7 @@ pub(super) fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32, p: Palet
             ))
             .show(ui, |ui| {
                 ui.set_max_width(page_width);
-                for block in split_text_blocks(text) {
+                for (block_idx, block) in blocks.into_iter().enumerate() {
                     match block {
                         TextBlock::Heading { level, text } => {
                             let size = match level {
@@ -144,6 +398,18 @@ pub(super) fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32, p: Palet
                             }
                             ui.add_space(10.0 * scale);
                         }
+                        TextBlock::Table(table) => {
+                            render_table_block(
+                                ui,
+                                block_idx,
+                                &table,
+                                body_size,
+                                body_line,
+                                scale,
+                                p,
+                            );
+                            ui.add_space(10.0 * scale);
+                        }
                         TextBlock::Lines(lines) => {
                             for line in lines {
                                 ui.add(
@@ -162,6 +428,39 @@ pub(super) fn render_text_page(ui: &mut egui::Ui, text: &str, dpi: u32, p: Palet
                 }
             });
     });
+}
+
+fn is_rows_range_label(text: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix("Rows ") else {
+        return false;
+    };
+    let Some((range, total)) = rest.split_once(" of ") else {
+        return false;
+    };
+    let Some((start, end)) = range.split_once('-') else {
+        return false;
+    };
+    !start.is_empty()
+        && !end.is_empty()
+        && !total.is_empty()
+        && start.chars().all(|c| c.is_ascii_digit())
+        && end.chars().all(|c| c.is_ascii_digit())
+        && total.chars().all(|c| c.is_ascii_digit())
+}
+
+/// True when a page is purely a spreadsheet/CSV table page (a table block
+/// optionally preceded by a `# Sheet` heading and/or a `Rows X-Y of Z` note).
+pub(super) fn is_table_only_page(blocks: &[TextBlock]) -> bool {
+    let mut has_table = false;
+    for block in blocks {
+        match block {
+            TextBlock::Table(_) => has_table = true,
+            TextBlock::Heading { level: 1, .. } => {}
+            TextBlock::Paragraph(p) if is_rows_range_label(p) => {}
+            _ => return false,
+        }
+    }
+    has_table
 }
 
 /// Split a text page into blank-line-separated blocks with light structure.
@@ -205,7 +504,11 @@ pub(super) fn push_body_block(blocks: &mut Vec<TextBlock>, lines: &[&str]) {
     if lines.iter().all(|line| is_rule(line)) {
         blocks.push(TextBlock::Rule);
     } else if is_table_block(lines) {
-        blocks.push(TextBlock::Lines(to_owned_lines(lines)));
+        if let Some(table) = parse_table_block(lines) {
+            blocks.push(TextBlock::Table(table));
+        } else {
+            blocks.push(TextBlock::Lines(to_owned_lines(lines)));
+        }
     } else if lines.iter().all(|line| is_list_item(line)) {
         blocks.push(TextBlock::List(to_owned_lines(lines)));
     } else if lines
@@ -261,6 +564,246 @@ pub(super) fn is_table_block(lines: &[&str]) -> bool {
         .filter(|line| line.contains('│') || line.contains('|') || line.contains('─'))
         .count();
     table_lines * 2 > lines.len()
+}
+
+fn render_table_block(
+    ui: &mut egui::Ui,
+    block_idx: usize,
+    table: &ParsedTable,
+    body_size: f32,
+    body_line: f32,
+    scale: f32,
+    p: Palette,
+) {
+    let header_font = theme::label_font(body_size);
+    let body_font = egui::FontId::proportional(body_size);
+    let pad_h = (8.0 * scale).round() as i8;
+    let pad_v = (6.0 * scale).round() as i8;
+
+    egui::Frame::new()
+        .fill(p.bg_recessed)
+        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(pad_h, pad_v))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("text_table_scroll", block_idx))
+                .show(ui, |ui| {
+                    egui::Grid::new(("text_table_grid", block_idx))
+                        .striped(true)
+                        .spacing([14.0 * scale, 6.0 * scale])
+                        .min_col_width(40.0 * scale)
+                        .show(ui, |ui| {
+                            if let Some(headers) = &table.headers {
+                                for (col_idx, cell) in headers.iter().enumerate() {
+                                    let align = table
+                                        .alignments
+                                        .get(col_idx)
+                                        .copied()
+                                        .unwrap_or(TableAlign::Left);
+                                    render_table_cell(
+                                        ui,
+                                        cell,
+                                        header_font.clone(),
+                                        p.text_primary,
+                                        body_line,
+                                        align,
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                            for row in &table.rows {
+                                for (col_idx, cell) in row.iter().enumerate() {
+                                    let align = table
+                                        .alignments
+                                        .get(col_idx)
+                                        .copied()
+                                        .unwrap_or(TableAlign::Left);
+                                    render_table_cell(
+                                        ui,
+                                        cell,
+                                        body_font.clone(),
+                                        p.text_primary,
+                                        body_line,
+                                        align,
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+}
+
+fn render_table_cell(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    line_height: f32,
+    align: TableAlign,
+) {
+    let label = egui::Label::new(theme::reading_job(text, font_id, color, line_height))
+        .selectable(true)
+        .wrap();
+    match align {
+        TableAlign::Left => {
+            ui.add(label);
+        }
+        TableAlign::Center => {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.add(label);
+            });
+        }
+        TableAlign::Right => {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.add(label);
+            });
+        }
+    }
+}
+
+/// Parse a Markdown pipe table or an `html2text` box-drawing table into
+/// structured headers, rows, and column alignments. Returns `None` if the
+/// block does not have at least two columns and one row.
+pub(super) fn parse_table_block(lines: &[&str]) -> Option<ParsedTable> {
+    if lines.iter().any(|line| line.contains('│')) {
+        parse_box_table(lines)
+    } else if lines.iter().any(|line| line.contains('|')) {
+        parse_pipe_table(lines)
+    } else {
+        None
+    }
+}
+
+fn parse_pipe_table(lines: &[&str]) -> Option<ParsedTable> {
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.len() < 2 {
+        return None;
+    }
+
+    let parsed_rows: Vec<Vec<String>> = non_empty
+        .iter()
+        .map(|line| split_delimited_row(line, '|'))
+        .collect();
+
+    let (headers, alignments, body_start) =
+        if let Some(aligns) = parse_markdown_separator_row(&parsed_rows[1]) {
+            (Some(parsed_rows[0].clone()), aligns, 2)
+        } else {
+            (None, Vec::new(), 0)
+        };
+
+    let mut rows = Vec::new();
+    for row in &parsed_rows[body_start..] {
+        if parse_markdown_separator_row(row).is_some() {
+            continue;
+        }
+        rows.push(row.clone());
+    }
+
+    normalize_table(headers, rows, alignments)
+}
+
+fn parse_box_table(lines: &[&str]) -> Option<ParsedTable> {
+    let mut headers: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_box_border_line(trimmed) {
+            // A horizontal divider right after the first row promotes it to header.
+            if headers.is_none()
+                && rows.len() == 1
+                && trimmed.chars().any(|ch| matches!(ch, '├' | '┼' | '─' | '━'))
+            {
+                headers = rows.pop();
+            }
+            continue;
+        }
+        if !trimmed.contains('│') {
+            continue;
+        }
+        rows.push(split_delimited_row(trimmed, '│'));
+    }
+
+    normalize_table(headers, rows, Vec::new())
+}
+
+fn normalize_table(
+    mut headers: Option<Vec<String>>,
+    mut rows: Vec<Vec<String>>,
+    mut alignments: Vec<TableAlign>,
+) -> Option<ParsedTable> {
+    let max_cols = headers
+        .as_ref()
+        .map_or(0, Vec::len)
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if max_cols < 2 || (headers.is_none() && rows.is_empty()) {
+        return None;
+    }
+
+    if let Some(hdr) = &mut headers {
+        hdr.resize(max_cols, String::new());
+    }
+    for row in &mut rows {
+        row.resize(max_cols, String::new());
+    }
+    alignments.resize(max_cols, TableAlign::Left);
+
+    Some(ParsedTable {
+        headers,
+        rows,
+        alignments,
+    })
+}
+
+fn split_delimited_row(line: &str, delim: char) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix(delim)
+        .unwrap_or(trimmed)
+        .strip_suffix(delim)
+        .unwrap_or_else(|| trimmed.strip_prefix(delim).unwrap_or(trimmed));
+    inner
+        .split(delim)
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn parse_markdown_separator_row(cells: &[String]) -> Option<Vec<TableAlign>> {
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let trimmed = cell.trim();
+        let left_colon = trimmed.starts_with(':');
+        let right_colon = trimmed.ends_with(':');
+        let core = trimmed.trim_matches(':');
+        if core.is_empty() || !core.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        aligns.push(match (left_colon, right_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn is_box_border_line(trimmed: &str) -> bool {
+    trimmed.chars().all(|ch| {
+        ch.is_whitespace() || matches!(ch, '─' | '━' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '+' | '-' | '=')
+    })
 }
 
 pub(super) fn is_list_item(line: &str) -> bool {
