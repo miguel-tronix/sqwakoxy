@@ -719,7 +719,10 @@ fn append_markdown_spans(
         }
 
         // Advance to the next potential markdown delimiter (at least one char).
-        let next_del = rest[1..].find(['`', '*']).map_or(rest.len(), |idx| idx + 1);
+        let first_len = rest.chars().next().map_or(0, char::len_utf8);
+        let next_del = rest[first_len..]
+            .find(['`', '*'])
+            .map_or(rest.len(), |idx| first_len + idx);
         job.append(
             &rest[..next_del],
             0.0,

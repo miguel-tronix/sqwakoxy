@@ -779,6 +779,25 @@ impl PresenterApp {
                 if let Some(tab_id) = self.active_response_tab {
                     self.render_agent_response_canvas(ui, tab_id);
                 } else {
+                if let Some((doc_id, text, dpi)) = self.active_doc().and_then(|doc| {
+                    (doc.page_texture.is_none())
+                        .then_some(doc.rendered_page.as_ref())
+                        .flatten()
+                        .filter(|render| text_page::is_table_only_text(&render.text))
+                        .map(|render| {
+                            (
+                                doc.info.doc_id.to_string(),
+                                render.text.clone(),
+                                doc.dpi,
+                            )
+                        })
+                }) {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            text_page::render_sticky_table_page(ui, &doc_id, &text, dpi, p);
+                        });
+                } else {
                     let scroll_id = self
                         .active_doc_id
                         .as_ref()
@@ -922,6 +941,7 @@ impl PresenterApp {
                                 }
                             });
                     });
+                }
                 }
             });
 

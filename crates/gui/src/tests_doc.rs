@@ -828,6 +828,27 @@ fn chat_markdown_renders_headings_rules_bold_italics_and_inline_code() {
     );
 }
 
+#[test]
+fn chat_markdown_handles_emojis_and_multibyte_chars_with_inline_delimiters() {
+    let job = build_chat_layout_job_with_palette(
+        "😀 **Bold** and 🚀 `code` and ✅ *italic* and café *unmatched",
+        Color32::from_rgb(228, 228, 231),
+        FontId::proportional(14.0),
+        FontId::monospace(14.0),
+        ChartPalette::DARK,
+    );
+    assert!(job.text.contains("😀 Bold"));
+    assert!(job.text.contains("🚀 code"));
+    assert!(job.text.contains("✅ italic"));
+    assert!(job.text.contains("café *unmatched"));
+    assert!(job.sections.iter().any(|s| s.format.italics));
+    assert!(
+        job.sections
+            .iter()
+            .any(|s| s.format.font_id == FontId::monospace(14.0))
+    );
+}
+
 // -----------------------------------------------------------------------
 // Agent Response tab pure domain logic, export & lifecycle
 // -----------------------------------------------------------------------

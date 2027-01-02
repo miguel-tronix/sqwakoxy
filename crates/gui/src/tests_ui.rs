@@ -259,6 +259,72 @@ fn table_blocks_stay_monospace_so_the_columns_line_up() {
     assert!(!super::is_table_block(&["│"]));
 }
 
+#[test]
+fn table_blocks_parse_markdown_and_box_tables_into_grids() {
+    let md_blocks = super::split_text_blocks(
+        "| Metric | Q1 | Q2 |\n| :--- | :---: | ---: |\n| Revenue | 100 | 120 |\n| Margin | 20% | 25% |",
+    );
+    assert_eq!(md_blocks.len(), 1);
+    match &md_blocks[0] {
+        super::TextBlock::Table(table) => {
+            assert_eq!(
+                table.headers.as_deref(),
+                Some(&["Metric".to_string(), "Q1".to_string(), "Q2".to_string()][..])
+            );
+            assert_eq!(
+                table.alignments,
+                vec![
+                    super::TableAlign::Left,
+                    super::TableAlign::Center,
+                    super::TableAlign::Right,
+                ]
+            );
+            assert_eq!(
+                table.rows,
+                vec![
+                    vec!["Revenue".to_string(), "100".to_string(), "120".to_string()],
+                    vec!["Margin".to_string(), "20%".to_string(), "25%".to_string()],
+                ]
+            );
+        }
+        other => panic!("expected TextBlock::Table, got {}", match other {
+            super::TextBlock::Heading { .. } => "Heading",
+            super::TextBlock::Paragraph(_) => "Paragraph",
+            super::TextBlock::List(_) => "List",
+            super::TextBlock::Lines(_) => "Lines",
+            super::TextBlock::Rule => "Rule",
+            super::TextBlock::Table(_) => "Table",
+        }),
+    }
+
+    let boxed = super::parse_table_block(&[
+        "┌──────┬───────┐",
+        "│ Name │ Value │",
+        "├──────┼───────┤",
+        "│ Cash │ 42    │",
+        "└──────┴───────┘",
+    ])
+    .expect("box table parses");
+    assert_eq!(
+        boxed.headers.as_deref(),
+        Some(&["Name".to_string(), "Value".to_string()][..])
+    );
+    assert_eq!(
+        boxed.rows,
+        vec![vec!["Cash".to_string(), "42".to_string()]]
+    );
+
+    let sheet_blocks = super::split_text_blocks(
+        "# Employee Full Record\n\nRows 2-35 of 10001\n\n│ Name │ Role │\n├──────┼──────┤\n│ Ada  │ Eng  │",
+    );
+    assert!(super::is_table_only_page(&sheet_blocks));
+
+    let mixed_blocks = super::split_text_blocks(
+        "# Report\n\nSome prose paragraph explaining the numbers below.\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+    );
+    assert!(!super::is_table_only_page(&mixed_blocks));
+}
+
 // -----------------------------------------------------------------------
 // Panel widths are decided by the user's resize, never by the content
 // -----------------------------------------------------------------------

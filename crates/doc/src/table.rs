@@ -16,6 +16,9 @@ const ROWS_PER_PAGE: usize = 34;
 const MAX_TABLE_WIDTH: usize = 76;
 const MIN_COL_WIDTH: usize = 3;
 const MAX_COL_WIDTH: usize = 32;
+/// Paginated spreadsheet/CSV tables render in a horizontally scrollable grid,
+/// so individual columns can keep up to this many characters without squashing.
+const MAX_PAGE_COL_WIDTH: usize = 120;
 
 /// One worksheet laid out as a table under a `# <name>` heading.
 pub(crate) struct Sheet {
@@ -129,7 +132,7 @@ pub(crate) fn paginate_sheets(sheets: &[Sheet]) -> (Vec<String>, Vec<OutlineItem
 /// Render `header` and `rows` as one aligned block — for tables that live
 /// inside another document, such as a Word table on the fallback text path.
 pub(crate) fn render_table(header: &[String], rows: &[Vec<String>]) -> String {
-    let widths = column_widths(header, rows);
+    let widths = column_widths(header, rows, MAX_COL_WIDTH, Some(MAX_TABLE_WIDTH));
     let numeric = numeric_columns(rows, &widths);
     let mut out = render_row(header, &widths, &numeric);
     out.push('\n');
@@ -152,7 +155,7 @@ fn paginate(
     first_row: u32,
     last_row: u32,
 ) -> Vec<String> {
-    let widths = column_widths(header, data);
+    let widths = column_widths(header, data, MAX_PAGE_COL_WIDTH, None);
     let numeric = numeric_columns(data, &widths);
     let rule = rule_line(&widths);
     let chunks: Vec<&[Vec<String>]> = if data.is_empty() {
@@ -189,9 +192,15 @@ fn paginate(
     pages
 }
 
-/// Column widths: the widest cell of each column, capped, then shrunk one
-/// character at a time until the row fits [`MAX_TABLE_WIDTH`].
-fn column_widths(header: &[String], data: &[Vec<String>]) -> Vec<usize> {
+/// Column widths: the widest cell of each column, capped at `max_col_width`,
+/// then optionally shrunk one character at a time until the row fits
+/// `max_table_width`.
+fn column_widths(
+    header: &[String],
+    data: &[Vec<String>],
+    max_col_width: usize,
+    max_table_width: Option<usize>,
+) -> Vec<usize> {
     let cols = header
         .len()
         .max(data.iter().map(Vec::len).max().unwrap_or(0))
@@ -199,7 +208,7 @@ fn column_widths(header: &[String], data: &[Vec<String>]) -> Vec<usize> {
     let mut widths = vec![1_usize; cols];
     let fit = |row: &[String], widths: &mut Vec<usize>| {
         for (index, cell) in row.iter().enumerate().take(cols) {
-            let width = cell.chars().count().min(MAX_COL_WIDTH);
+            let width = cell.chars().count().min(max_col_width);
             widths[index] = widths[index].max(width);
         }
     };
@@ -208,21 +217,23 @@ fn column_widths(header: &[String], data: &[Vec<String>]) -> Vec<usize> {
         fit(row, &mut widths);
     }
 
-    loop {
-        let total = widths.iter().sum::<usize>() + widths.len() * 3 + 1;
-        if total <= MAX_TABLE_WIDTH {
-            break;
+    if let Some(max_table_width) = max_table_width {
+        loop {
+            let total = widths.iter().sum::<usize>() + widths.len() * 3 + 1;
+            if total <= max_table_width {
+                break;
+            }
+            let Some(widest) = widths
+                .iter()
+                .enumerate()
+                .filter(|(_, width)| **width > MIN_COL_WIDTH)
+                .max_by_key(|(_, width)| **width)
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            widths[widest] -= 1;
         }
-        let Some(widest) = widths
-            .iter()
-            .enumerate()
-            .filter(|(_, width)| **width > MIN_COL_WIDTH)
-            .max_by_key(|(_, width)| **width)
-            .map(|(index, _)| index)
-        else {
-            break;
-        };
-        widths[widest] -= 1;
     }
     widths
 }
